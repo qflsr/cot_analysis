@@ -23,12 +23,11 @@ CHART_CONFIG = {"displayModeBar": False}
 CSS = f"""
 <style>
 .block-container {{padding-top: 2.5rem; max-width: 1500px;}}
-h1 {{font-weight: 700; letter-spacing: -0.02em; color: {theme.INK};}}
-h3, h5 {{color: {theme.INK};}}
+h1 {{font-weight: 700; letter-spacing: -0.02em;}}
 .cards {{display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr)); gap: 1rem; margin: 0.5rem 0 1.75rem;}}
-.card {{background: {theme.SURFACE}; border: 1px solid {theme.BORDER}; border-radius: 16px; padding: 1.1rem 1.4rem; display: grid; grid-row: span 3; grid-template-rows: subgrid; row-gap: 0.3rem; align-items: start;}}
+.card {{background: rgba(128,128,128,0.07); border: 1px solid rgba(128,128,128,0.22); border-radius: 16px; padding: 1.1rem 1.4rem; display: grid; grid-row: span 3; grid-template-rows: subgrid; row-gap: 0.3rem; align-items: start;}}
 .card .label {{font-size: 1rem; color: {theme.MUTED};}}
-.card .value {{font-size: 2rem; font-weight: 650; color: {theme.INK}; line-height: 1.2; font-variant-numeric: tabular-nums;}}
+.card .value {{font-size: 2rem; font-weight: 650; line-height: 1.2; font-variant-numeric: tabular-nums;}}
 .card .delta {{font-size: 1rem; font-weight: 550; color: {theme.MUTED}; font-variant-numeric: tabular-nums;}}
 .card .up {{color: {theme.UP};}} .card .down {{color: {theme.DOWN};}}
 </style>
@@ -107,7 +106,7 @@ def price_line(fig: go.Figure, price: pd.Series, label: str, quote_unit: str) ->
     digits = price_digits(clean.iloc[-1])
     suffix = f" {quote_unit}" if quote_unit else ""
     fig.add_trace(go.Scatter(x=clean.index, y=clean, name=label, mode="lines",
-                             line=dict(color=theme.PRICE, width=1.5),
+                             line=dict(color=theme.PRICE, width=1.8),
                              hovertemplate=f"%{{y:,.{digits}f}}{suffix}<extra></extra>"), secondary_y=True)
     fig.update_yaxes(visible=True, side="right", showgrid=False, tickfont_color=theme.PRICE, nticks=6,
                      title_text=quote_unit or None, title_font_color=theme.PRICE, secondary_y=True)
@@ -130,7 +129,7 @@ def composition_chart(shares: pd.DataFrame, colors: dict, price: pd.Series, labe
                                  line=dict(width=0.8, color="white"), fillcolor=theme.rgba(colors[name], 0.62),
                                  hovertemplate="%{y:.1f}%<extra></extra>"), secondary_y=False)
     price_line(fig, price, label, quote_unit)
-    fig.update_traces(line=dict(color=theme.PRICE, width=2), selector=dict(name=label))
+    fig.update_traces(line=dict(color=theme.PRICE, width=2.4), selector=dict(name=label))
     fig.update_layout(showlegend=False)
     fig.update_yaxes(range=[0, 100], showgrid=False, secondary_y=False)
     return fig
@@ -145,7 +144,7 @@ def legend(items: dict[str, str], line_item: str | None = None) -> None:
         swatches += (f'<span style="white-space:nowrap"><span style="display:inline-block;width:18px;height:0;'
                      f'border-top:2px solid {theme.PRICE};margin-right:.45rem;vertical-align:4px"></span>'
                      f'{escape(line_item)}</span>')
-    st.markdown(f'<div style="font-size:1rem;color:{theme.TEXT};margin:.2rem 0 .6rem">{swatches}</div>',
+    st.markdown(f'<div style="font-size:1rem;margin:.2rem 0 .6rem">{swatches}</div>',
                 unsafe_allow_html=True)
 
 

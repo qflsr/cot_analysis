@@ -19,7 +19,8 @@ EMERALD = "#059669"
 
 UP, DOWN = EMERALD, ROSE
 LONG, SHORT, SPREAD = EMERALD, ROSE, AMBER
-PRICE = INK
+# Mid-tone slate: readable on both light and dark backgrounds.
+PRICE = "#7c8aa5"
 OPEN_INTEREST = TEAL
 OPTIONS = VIOLET
 CYCLES = [AMBER, TEAL, VIOLET, ROSE]
@@ -33,7 +34,7 @@ def rgba(color: str, alpha: float) -> str:
 
 
 pio.templates["cot"] = go.layout.Template(layout=dict(
-    font=dict(family=FONT, size=14, color=TEXT),
+    font=dict(family=FONT, size=14, color=MUTED),
     colorway=[BLUE, ROSE, TEAL, AMBER, VIOLET, EMERALD],
     paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
     hovermode="x unified", dragmode=False, bargap=0.25,
