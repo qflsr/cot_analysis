@@ -196,3 +196,66 @@ def cycle_table(price: pd.Series, windows: list[dict], reward: bool) -> pd.DataF
         comparison_rows[drawdown] = table.loc[drawdown, current] - table.loc[drawdown, done].astype(float).mean()
         table["Current vs. average"] = pd.Series(comparison_rows)
     return table
+
+
+# --- Spot ETF flows -----------------------------------------------------------------------------------
+
+ETF_HORIZONS = {"1D": None, "1W": pd.DateOffset(weeks=1), "2W": pd.DateOffset(weeks=2),
+                "3W": pd.DateOffset(weeks=3), "1M": pd.DateOffset(months=1), "2M": pd.DateOffset(months=2)}
+
+
+def etf_changes(flows: pd.DataFrame, price: pd.Series) -> tuple[pd.DataFrame, dict]:
+    """Net flow (US$m) per column over each horizon, plus the price change (%) over the same dates.
+
+    Each horizon runs from the last flow date on or before (latest - horizon), exclusive, to the latest date.
+    """
+    latest = flows.index[-1]
+    cumulative = flows.fillna(0).cumsum()
+    price = price.dropna().sort_index()
+    values, refs = {}, {}
+    for label, offset in ETF_HORIZONS.items():
+        base = (flows.index[-2] if len(flows) > 1 else None) if offset is None \
+            else reference_date(flows.index, latest - offset)
+        refs[label] = base
+        if base is None:
+            values[label] = {**{name: float("nan") for name in flows}, PRICE_ROW: float("nan")}
+            continue
+        delta = (cumulative.loc[latest] - cumulative.loc[base]).to_dict()
+        before = price.asof(base) if not price.empty and base >= price.index[0] else float("nan")
+        after = price.asof(latest) if not price.empty and latest >= price.index[0] else float("nan")
+        delta[PRICE_ROW] = 100 * (after / before - 1) if pd.notna(before) and pd.notna(after) and before > 0 \
+            else float("nan")
+        values[label] = delta
+    return pd.DataFrame(values), refs
+
+
+def etf_summary(flows: pd.DataFrame, window: slice) -> pd.DataFrame:
+    """Per fund: cumulative since launch, then total / average / max / min daily flow within the window.
+
+    Averages, like Excel's AVERAGE on Farside's '-' cells, skip days without a published value.
+    """
+    period = flows.loc[window]
+    return pd.DataFrame({
+        "Cumulative since launch": flows.sum(min_count=1),
+        "Period total": period.sum(min_count=1),
+        "Average day": period.mean(),
+        "Best day": period.max(),
+        "Worst day": period.min(),
+        "Last day": flows.iloc[-1],
+    })
+
+
+def at_report_dates(daily: pd.Series, dates: pd.DatetimeIndex) -> pd.Series:
+    """Last daily value on or before each report date; NaN before the series starts."""
+    daily = daily.dropna().sort_index()
+    if daily.empty:
+        return pd.Series(float("nan"), index=dates)
+    values = daily.reindex(daily.index.union(dates)).ffill().reindex(dates)
+    return values.where(dates >= daily.index[0])
+
+
+def weekly_correlation(a: pd.Series, b: pd.Series, minimum: int = 8) -> float:
+    pair = pd.concat([a, b], axis=1, join="inner").dropna()
+    if len(pair) < minimum or pair.std().eq(0).any():
+        return float("nan")
+    return float(pair.iloc[:, 0].corr(pair.iloc[:, 1]))

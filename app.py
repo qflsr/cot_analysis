@@ -7,11 +7,13 @@ import plotly.graph_objects as go
 import streamlit as st
 from plotly.subplots import make_subplots
 
-from analytics import (ACTORS, OI_ROW, PRICE_ROW, changes, comparison, cot_index, cycle_paths, cycle_table,
-                       cycle_windows, holders, numeric, positions, trader_counts)
+from analytics import (ACTORS, OI_ROW, PRICE_ROW, at_report_dates, changes, comparison, cot_index, cycle_paths,
+                       cycle_table, cycle_windows, etf_changes, etf_summary, holders, numeric, positions,
+                       trader_counts, weekly_correlation)
 import theme
-from market_data import (CRYPTO, FEATURED, HALVINGS, REPORTS, DataError, History, Market, catalog, contract_size,
-                         fetch_cot, fetch_crypto_history, fetch_price)
+from market_data import (CRYPTO, FARSIDE, FEATURED, HALVINGS, REPORTS, DataError, EtfFlows, History, Market,
+                         Snapshot, catalog, contract_size, fetch_cot, fetch_crypto_history, fetch_etf_flows,
+                         fetch_price)
 
 st.set_page_config(page_title="COT positioning", page_icon="📊", layout="wide")
 
@@ -42,6 +44,11 @@ def report_cache(family: str, code: str, combined: bool) -> History:
 @st.cache_resource(max_entries=24)
 def price_cache(ticker: str) -> History:
     return History(overlap_days=3)
+
+
+@st.cache_resource(max_entries=4)
+def etf_cache(coin: str) -> Snapshot:
+    return Snapshot()
 
 
 @st.cache_data(ttl=86400)
@@ -326,7 +333,7 @@ def main() -> None:
     amount_digits = 1 if unit == coin and size and size < 1 else 0
 
     title = st.empty()
-    views = VIEWS + (["Cycles"] if market.ticker in ("BTC", "ETH") else [])
+    views = VIEWS + (["Cycles", "ETF flows"] if market.ticker in ("BTC", "ETH") else [])
     if st.session_state.get("view") not in views:
         st.session_state["view"] = "Overview"
     view = st.segmented_control("View", views, key="view", label_visibility="collapsed",
@@ -531,6 +538,180 @@ def main() -> None:
                 else:
                     shown.loc[row, col] = f"{value:.1f}"
         st.table(shown.rename(index=lambda row: row.replace("($)", f"({quote_unit})")), width="content")
+
+    elif view == "ETF flows":
+        coin = market.ticker
+        try:
+            with st.spinner("Loading ETF flows…"):
+                etf, warning = etf_cache(coin).read(partial(fetch_etf_flows, coin), force=force)
+        except DataError as exc:
+            data_warning(f"{coin} ETF flows unavailable from Farside. COT views are still available.", exc)
+            st.markdown(f"Source page: [{FARSIDE[coin]}]({FARSIDE[coin]})")
+            return
+        if warning:
+            data_warning("Farside refresh failed. Showing cached ETF flows.", warning)
+        assert isinstance(etf, EtfFlows)
+        # Follow the newest flows unless the user picked an end date before the last COT report.
+        etf_end = etf.flows.index[-1] if end >= raw.index[-1] else end
+        funds = etf.flows.loc[:etf_end]
+        total = etf.total.loc[:etf_end]
+        if funds.empty:
+            st.info("No ETF flows before the selected end date.")
+            return
+        etf_end = funds.index[-1]
+        title.title(f"{coin} spot ETF flows · as of {etf_end:%d %b %Y}")
+        etf_window = slice(start, etf_end)
+        etf_price = daily_price.loc[:etf_end] if not daily_price.empty else daily_price
+        shown_price = etf_price.loc[start:]
+        etf_comparison = f" vs. {price_label}" if shown_price.notna().any() else ""
+        cumulative = total.fillna(0).cumsum()
+
+        def flow_sum(offset: pd.DateOffset) -> float:
+            return total.loc[total.index > etf_end - offset].sum()
+
+        week, month = flow_sum(pd.DateOffset(weeks=1)), flow_sum(pd.DateOffset(months=1))
+        last = total.iloc[-1]
+        cards([
+            (f"Net flow on {etf_end:%d %b} (US$ m)", fmt(last, 1), last,
+             "Inflow" if last > 0 else "Outflow" if last < 0 else "No flow"),
+            ("Cumulative since launch (US$ m)", fmt(cumulative.iloc[-1]), float("nan"),
+             f"Since {total.index[0]:%d %b %Y}"),
+            ("Last 7 days (US$ m)", fmt(week, 1), week, "Net inflow" if week > 0 else "Net outflow"),
+            ("Last month (US$ m)", fmt(month, 1), month, "Net inflow" if month > 0 else "Net outflow"),
+        ])
+        st.caption(f"Source: Farside Investors ({FARSIDE[coin]}). Daily net flows of US spot {coin} ETFs in "
+                   "US$ millions; '-' days on Farside count as no data.")
+
+        st.subheader(f"Net flows (US$ m){etf_comparison}")
+        step = st.segmented_control("Aggregation", ["Daily", "Weekly", "Monthly"], key="etf_step",
+                                    label_visibility="collapsed", on_change=keep_selection,
+                                    args=("etf_step", "Daily")) or "Daily"
+        bars = total.loc[etf_window]
+        if step != "Daily":
+            bars = bars.resample("W-FRI" if step == "Weekly" else "ME").sum(min_count=1).dropna()
+        fig = figure()
+        fig.add_trace(go.Bar(x=bars.index, y=bars, name=f"{step} net flow",
+                             marker_color=[theme.UP if v >= 0 else theme.DOWN for v in bars],
+                             hovertemplate="%{y:+,.1f} US$ m<extra></extra>"), secondary_y=False)
+        zero_line(fig)
+        price_line(fig, shown_price, price_label, quote_unit)
+        show(fig)
+
+        order = funds.sum().sort_values(ascending=False).index.tolist()
+        palette = [theme.ROSE, theme.TEAL, theme.AMBER, theme.VIOLET, theme.EMERALD]
+        fund_colors = {fund: palette[i % len(palette)] for i, fund in enumerate(order)}
+
+        def fund_label(fund: str) -> str:
+            name = etf.names.get(fund, "")
+            return f"{fund} · {name}" if name else fund
+
+        st.subheader(f"Cumulative flow by fund (US$ m){etf_comparison}",
+                     help="Running sum of daily net flows since each fund's first published day.")
+        largest = funds.sum().abs().sort_values(ascending=False).index[:4].tolist()
+        picked = st.pills("Funds", ["Total"] + order, selection_mode="multi", default=["Total"] + largest,
+                          format_func=lambda f: f if f == "Total" else fund_label(f),
+                          key=f"etf_funds_{coin}", label_visibility="collapsed")
+        fig = figure()
+        for fund in picked:
+            series = (cumulative if fund == "Total" else funds[fund].fillna(0).cumsum()).loc[etf_window]
+            if fund == "Total":
+                line(fig, series, "Total", theme.BLUE, 1, width=3.2, suffix=" US$ m")
+            else:
+                line(fig, series, fund_label(fund), fund_colors[fund], 1, width=2, suffix=" US$ m")
+        zero_line(fig)
+        price_line(fig, shown_price, price_label, quote_unit)
+        show(fig)
+
+        st.subheader("Flows by fund (US$ m)",
+                     help="Cumulative since launch uses all history up to the end date. Period total, average, "
+                          "best and worst day use the selected period; averages skip days without a value.")
+        summary = etf_summary(pd.concat([funds, total], axis=1), etf_window)
+        summary.insert(0, "Fee", [etf.fees.get(f, float("nan")) for f in summary.index])
+        summary.insert(0, "Fund", [etf.names.get(f, "") for f in summary.index])
+        summary.loc["Total", "Fund"] = "All funds"
+        summary = summary.loc[order + ["Total"]]
+        money = [c for c in summary.columns if c not in ("Fund", "Fee")]
+        st.table(summary.style
+                 .format("{:.2%}", subset=["Fee"], na_rep="—")
+                 .format("{:+,.1f}", subset=money, na_rep="—")
+                 .map(lambda v: f"color: {theme.UP}; font-weight: 600" if isinstance(v, float) and v > 0
+                      else f"color: {theme.DOWN}; font-weight: 600" if isinstance(v, float) and v < 0 else "",
+                      subset=money))
+
+        st.subheader("Net flows over recent horizons (US$ m)",
+                     help="Sum of daily net flows from the date in the column header (exclusive) to the latest "
+                          "day. The price row is the price change over the same dates.")
+        table, refs = etf_changes(pd.concat([funds, total], axis=1), etf_price)
+        if table.loc[PRICE_ROW].isna().all():
+            table = table.drop(PRICE_ROW)
+        table = table.loc[[f for f in order + ["Total", PRICE_ROW] if f in table.index]]
+        table.index = [fund_label(f) if f in etf.names else f for f in table.index]
+        table.columns = [f"{key} · {refs[key]:%d %b}" if refs[key] is not None else key for key in table.columns]
+        flow_rows = [r for r in table.index if r != PRICE_ROW]
+        st.table(table.style
+                 .format("{:+,.1f}", subset=pd.IndexSlice[flow_rows, :], na_rep="—")
+                 .format("{:+,.1f}%", subset=pd.IndexSlice[[r for r in table.index if r == PRICE_ROW], :],
+                         na_rep="—")
+                 .map(lambda v: f"color: {theme.UP}; font-weight: 600" if v > 0
+                      else f"color: {theme.DOWN}; font-weight: 600" if v < 0 else ""))
+
+        st.subheader("ETF flows vs. CME positioning",
+                     help="CME positions are weekly (report date, usually Tuesday). ETF flows are summed over the "
+                          "same weeks. Leveraged funds often short CME futures against ETF holdings (basis trade); "
+                          "the report does not reveal intent.")
+        left, right = st.columns([3, 2])
+        with left:
+            chosen = st.pills("Positions", names, selection_mode="multi", default=names[:2],
+                              key=f"etf_actors_{market.family}", label_visibility="collapsed")
+        with right:
+            mode = st.segmented_control("Show", ["Levels", "Weekly changes"], key="etf_mode",
+                                        label_visibility="collapsed", on_change=keep_selection,
+                                        args=("etf_mode", "Levels")) or "Levels"
+        unit_name = "% of open interest" if percent else amount_unit
+        net_digits = 1 if percent else amount_digits
+        report_dates = hist.index
+        etf_level = at_report_dates(cumulative, report_dates)
+        etf_weekly = etf_level.diff()
+        changes_mode = mode == "Weekly changes"
+        etf_series = (etf_weekly if changes_mode else etf_level).loc[window]
+        fig = figure()
+        nets = {}
+        for actor in chosen:
+            net = groups[actor]["Net / OI"] if percent else groups[actor]["Net"] * factor
+            nets[actor] = net.diff() if changes_mode else net
+            line(fig, nets[actor].loc[window], actor, colors[actor], net_digits, suffix="%" if percent else "")
+        etf_name = "ETF net flow, week" if changes_mode else "ETF cumulative flow"
+        if changes_mode:
+            fig.add_trace(go.Bar(x=etf_series.index, y=etf_series, name=etf_name, opacity=0.45,
+                                 marker_color=[theme.UP if v >= 0 else theme.DOWN for v in etf_series.fillna(0)],
+                                 hovertemplate="%{y:+,.0f} US$ m<extra></extra>"), secondary_y=True)
+        else:
+            fig.add_trace(go.Scatter(x=etf_series.index, y=etf_series, name=etf_name, mode="lines",
+                                     line=dict(color=theme.PRICE, width=1.8), fill="tozeroy",
+                                     fillcolor=theme.rgba(theme.PRICE, 0.15),
+                                     hovertemplate="%{y:,.0f} US$ m<extra></extra>"), secondary_y=True)
+        fig.update_yaxes(visible=True, side="right", showgrid=False, tickfont_color=theme.PRICE, nticks=6,
+                         title_text="ETF, US$ m", title_font_color=theme.PRICE, secondary_y=True)
+        fig.update_yaxes(title_text=f"CME net{' change' if changes_mode else ''}, {unit_name}", secondary_y=False)
+        if changes_mode:
+            # Put zero at the same height on both axes.
+            for values, secondary in ((pd.concat([n.loc[window] for n in nets.values()]) if nets
+                                       else pd.Series(dtype=float), False), (etf_series, True)):
+                peak = values.abs().max()
+                if pd.notna(peak) and peak > 0:
+                    fig.update_yaxes(range=[-1.1 * peak, 1.1 * peak], secondary_y=secondary)
+        zero_line(fig)
+        show(fig, key="etf_vs_cot")
+        notes = []
+        for actor, net in nets.items():
+            corr = weekly_correlation(etf_weekly.loc[window], net.diff().loc[window] if not changes_mode
+                                      else net.loc[window])
+            if pd.notna(corr):
+                notes.append(f"{actor} {corr:+.2f}")
+        if notes:
+            st.caption("Correlation of weekly changes with weekly ETF flows over the selected period: "
+                       + " · ".join(notes) + ". Values near +1 or −1 mean the two move together or opposite; "
+                       "this is not evidence of cause.")
 
     elif view == "Options impact":
         try:

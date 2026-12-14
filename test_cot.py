@@ -6,9 +6,34 @@ import pandas as pd
 from curl_cffi.requests.exceptions import DNSError
 from streamlit.testing.v1 import AppTest
 
-from analytics import (OI_ROW, PRICE_ROW, changes, comparison, cot_index, cycle_paths, cycle_table, cycle_windows,
-                       holders, positions, trader_counts)
-from market_data import CODE, DATE, FEATURED, NAME, OI, DataError, History, catalog, contract_size, fetch_cot, yahoo_daily
+from analytics import (OI_ROW, PRICE_ROW, at_report_dates, changes, comparison, cot_index, cycle_paths, cycle_table,
+                       cycle_windows, etf_changes, etf_summary, holders, positions, trader_counts, weekly_correlation)
+from market_data import (CODE, DATE, FEATURED, NAME, OI, DataError, History, Snapshot, catalog, contract_size,
+                         fetch_cot, flow_value, parse_farside, yahoo_daily)
+
+
+BTC_PAGE = """<html><body><table class="etf">
+<thead>
+<tr><th></th><th><img src="ishares.png"></th><th><img src="f.png"></th><th><img src="g.png"></th><th></th></tr>
+<tr><th></th><th>Blackrock</th><th>&nbsp;&nbsp;Fidelity</th><th>&nbsp;&nbsp;&nbsp;&nbsp;Grayscale</th><th></th></tr>
+<tr><th></th><th>IBIT</th><th>FBTC</th><th>GBTC</th><th>Total</th></tr>
+<tr><td><span>Fee</span></td><td>0.25%</td><td>0.25%</td><td>1.50%</td><td></td></tr>
+</thead>
+<tbody>
+<tr><td>11 Jan 2024</td><td>111.7</td><td>227.0</td><td>(95.1)</td><td>243.6</td></tr>
+<tr><td>12 Jan 2024</td><td>386.0</td><td>-</td><td>(484.1)</td><td>(98.1)</td></tr>
+<tr><td>15 Jan 2024</td><td>-</td><td>-</td><td>-</td><td>-</td></tr>
+<tr><td>16 Jan 2024</td><td>1,119.9</td><td>0.0</td><td>(594.4)</td><td>525.5</td></tr>
+<tr><td>Total</td><td>1,617.6</td><td>227.0</td><td>(1,173.6)</td><td>671.0</td></tr>
+<tr><td>Average</td><td>539.2</td><td>113.5</td><td>(391.2)</td><td>223.7</td></tr>
+</tbody></table></body></html>"""
+
+ETH_PAGE = """<table><tr><td></td><td>ETHA</td><td>ETHB</td><td>ETHE</td><td>Total</td></tr>
+<tr><td>Fee</td><td>0.25%</td><td>0.25%</td><td>2.50%</td><td></td></tr>
+<tr><td>Seed</td><td>10.0</td><td>-</td><td>*</td><td></td></tr>
+<tr><td>23 Jul 2024</td><td>266.5</td><td>-</td><td>(484.1)</td><td>(217.6)</td></tr>
+<tr><td>24 Jul 2024</td><td>17.4</td><td>-</td><td>(326.9)</td><td>(309.5)</td></tr>
+<tr><td>Maximum</td><td>266.5</td><td>-</td><td>(326.9)</td><td></td></tr></table>"""
 
 
 def frame(rows):
@@ -204,6 +229,98 @@ class COTTests(unittest.TestCase):
         self.assertTrue(pd.isna(comparison_col["Price at top ($)"]))
         self.assertTrue(pd.isna(comparison_col["Block reward after halving (BTC)"]))
 
+
+    def test_farside_values_use_parentheses_for_outflows(self):
+        self.assertEqual(flow_value("(95.1)"), -95.1)
+        self.assertEqual(flow_value("1,119.9"), 1119.9)
+        self.assertTrue(pd.isna(flow_value("-")))
+        self.assertTrue(pd.isna(flow_value("")))
+
+    def test_farside_table_reads_tickers_fees_and_skips_closed_days(self):
+        etf = parse_farside(BTC_PAGE)
+        self.assertEqual(list(etf.flows.columns), ["IBIT", "FBTC", "GBTC"])
+        self.assertEqual(list(etf.flows.index), [pd.Timestamp(d) for d in ("2024-01-11", "2024-01-12", "2024-01-16")])
+        self.assertEqual(etf.flows.loc["2024-01-16", "IBIT"], 1119.9)
+        self.assertEqual(etf.flows.loc["2024-01-11", "GBTC"], -95.1)
+        self.assertTrue(pd.isna(etf.flows.loc["2024-01-12", "FBTC"]))
+        self.assertEqual(etf.total.loc["2024-01-12"], -98.1)
+        self.assertAlmostEqual(etf.fees["GBTC"], 0.015)
+        self.assertEqual(etf.names["IBIT"], "BlackRock")
+
+    def test_farside_table_without_name_row_and_new_fund(self):
+        etf = parse_farside(ETH_PAGE)
+        self.assertEqual(list(etf.flows.columns), ["ETHA", "ETHB", "ETHE"])
+        self.assertEqual(len(etf.flows), 2)
+        self.assertTrue(etf.flows["ETHB"].isna().all())
+        self.assertEqual(etf.names["ETHB"], "")
+        self.assertEqual(list(etf.total), [-217.6, -309.5])
+        with self.assertRaises(DataError):
+            parse_farside("<html><p>Just a moment...</p></html>")
+
+    def test_snapshot_keeps_last_download_when_refresh_fails(self):
+        snapshot = Snapshot()
+        value, warning = snapshot.read(lambda: "first")
+        self.assertEqual((value, warning), ("first", None))
+
+        def fail():
+            raise DataError("blocked")
+
+        value, warning = snapshot.read(fail, force=True)
+        self.assertEqual((value, warning), ("first", "blocked"))
+        with self.assertRaises(DataError):
+            Snapshot().read(fail)
+
+    def test_etf_changes_sum_flows_since_reference_dates(self):
+        dates = pd.bdate_range("2026-10-01", "2026-12-11")
+        flows = pd.DataFrame({"IBIT": 10.0, "GBTC": -1.0}, index=dates)
+        flows.loc[dates[-3], "IBIT"] = float("nan")
+        price = pd.Series(100.0, index=pd.date_range("2026-09-01", "2026-12-11"))
+        price.loc["2026-12-11"] = 110.0
+        table, refs = etf_changes(flows, price)
+        self.assertEqual(refs["1D"], pd.Timestamp("2026-12-10"))
+        self.assertEqual(table.loc["IBIT", "1D"], 10)
+        self.assertEqual(refs["1W"], pd.Timestamp("2026-12-04"))
+        self.assertEqual(table.loc["IBIT", "1W"], 40)
+        self.assertEqual(table.loc["GBTC", "1W"], -5)
+        self.assertAlmostEqual(table.loc[PRICE_ROW, "1W"], 10)
+        summary = etf_summary(flows, slice("2026-12-07", "2026-12-11"))
+        self.assertEqual(summary.loc["IBIT", "Period total"], 40)
+        self.assertEqual(summary.loc["IBIT", "Average day"], 10)
+
+    def test_etf_flows_align_to_report_dates(self):
+        cumulative = pd.Series([1.0, 3.0, 6.0], index=pd.to_datetime(["2024-01-11", "2024-01-12", "2024-01-16"]))
+        reports = pd.to_datetime(["2024-01-09", "2024-01-16", "2024-01-23"])
+        self.assertEqual(at_report_dates(cumulative, pd.DatetimeIndex(reports)).tolist()[1:], [6.0, 6.0])
+        self.assertTrue(pd.isna(at_report_dates(cumulative, pd.DatetimeIndex(reports)).iloc[0]))
+        a = pd.Series(range(10), dtype=float)
+        self.assertAlmostEqual(weekly_correlation(a, -a), -1)
+        self.assertTrue(pd.isna(weekly_correlation(a.iloc[:5], a.iloc[:5])))
+
+    def test_etf_view_renders_flows_and_positions(self):
+        btc = next(m for m in FEATURED if m.ticker == "BTC")
+        dates = pd.date_range("2024-01-02", "2026-12-08", freq="7D")
+        cot = pd.DataFrame({OI: 20000, "lev_money_positions_long": 5000, "lev_money_positions_short": 9000,
+                            "asset_mgr_positions_long": 6000, "asset_mgr_positions_short": 1000,
+                            "contract_units": "(5 Bitcoins)"}, index=pd.DatetimeIndex(dates, name="date"))
+        days = pd.date_range("2014-09-17", "2026-12-12")
+        prices = pd.DataFrame({"close": 100.0}, index=pd.DatetimeIndex(days, name="date"))
+        etf = parse_farside(BTC_PAGE.replace("16 Jan 2024", "11 Dec 2026"))
+        with (patch("market_data.FEATURED", (btc,)),
+              patch("market_data.fetch_cot", return_value=cot),
+              patch("market_data.fetch_crypto_history", return_value=prices),
+              patch("market_data.fetch_etf_flows", return_value=etf)):
+            app = AppTest.from_file("app.py", default_timeout=30).run()
+            app.segmented_control(key="view").set_value("ETF flows").run()
+            self.assertFalse(app.exception)
+            self.assertIn("ETF flows · as of 11 Dec 2026", app.title[0].value)
+            charts = [json.loads(item.proto.spec) for item in app.get("plotly_chart")]
+            self.assertEqual(len(charts), 3)
+            names = {trace.get("name") for trace in charts[2]["data"]}
+            self.assertTrue({"Asset managers", "Leveraged funds", "ETF cumulative flow"} <= names)
+            app.segmented_control(key="etf_mode").set_value("Weekly changes").run()
+        self.assertFalse(app.exception)
+        names = {trace.get("name") for trace in json.loads(app.get("plotly_chart")[2].proto.spec)["data"]}
+        self.assertIn("ETF net flow, week", names)
 
 if __name__ == "__main__":
     unittest.main()

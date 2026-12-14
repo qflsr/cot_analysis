@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
+from datetime import datetime
 from threading import Lock
 from time import monotonic
 from typing import Callable
@@ -214,3 +215,150 @@ def fetch_crypto_history(ticker: str, since: pd.Timestamp | None, end: pd.Timest
     except DataError:
         return recent
     return pd.concat([early, recent]).sort_index() if not early.empty else recent
+
+
+# --- Spot ETF flows (Farside Investors) -------------------------------------------------------------
+
+FARSIDE = {"BTC": "https://farside.co.uk/bitcoin-etf-flow-all-data/",
+           "ETH": "https://farside.co.uk/ethereum-etf-flow-all-data/"}
+# Issuer names for tickers Farside lists; unknown tickers are shown by ticker only.
+FUND_NAMES = {
+    "IBIT": "BlackRock", "FBTC": "Fidelity", "BITB": "Bitwise", "ARKB": "Ark 21Shares", "BTCO": "Invesco",
+    "EZBC": "Franklin", "BRRR": "Valkyrie", "HODL": "VanEck", "BTCW": "WisdomTree", "MSBT": "Morgan Stanley",
+    "GBTC": "Grayscale", "BTC": "Grayscale Mini",
+    "ETHA": "BlackRock", "FETH": "Fidelity", "ETHW": "Bitwise", "CETH": "21Shares", "TETH": "21Shares",
+    "ETHV": "VanEck", "QETH": "Invesco", "EZET": "Franklin", "ETHE": "Grayscale", "ETH": "Grayscale Mini",
+}
+TICKER = re.compile(r"^[A-Z]{2,5}$")
+
+
+@dataclass(frozen=True)
+class EtfFlows:
+    """Daily net flows in US$ millions: one column per fund ticker, NaN where Farside shows '-'."""
+    flows: pd.DataFrame
+    total: pd.Series
+    fees: dict[str, float]
+    names: dict[str, str]
+
+
+def _text(cell) -> str:
+    return " ".join(cell.text_content().replace("\xa0", " ").split())
+
+
+def _date(text: str) -> pd.Timestamp | None:
+    for fmt in ("%d %b %Y", "%d %B %Y"):
+        try:
+            return pd.Timestamp(datetime.strptime(text, fmt))
+        except ValueError:
+            pass
+    return None
+
+
+def flow_value(text: str) -> float:
+    """'(95.1)' -> -95.1, '1,119.9' -> 1119.9, '-' or blank -> NaN."""
+    text = text.strip().replace(",", "").replace("$", "")
+    negative = text.startswith("(") and text.endswith(")")
+    text = text.strip("()").strip()
+    try:
+        value = float(text)
+    except ValueError:
+        return float("nan")
+    return -value if negative else value
+
+
+def _fee(text: str) -> float:
+    value = flow_value(text.replace("%", ""))
+    return value / 100 if pd.notna(value) else float("nan")
+
+
+def parse_farside(html: str) -> EtfFlows:
+    """Read the Farside all-data table: header rows (names, tickers, fee), then one row per date."""
+    import lxml.html
+
+    best: tuple[list[list[str]], int] | None = None
+    for table in lxml.html.fromstring(html).iter("table"):
+        rows = [[_text(cell) for cell in row.xpath("./th|./td")] for row in table.iter("tr")]
+        rows = [row for row in rows if row]
+        dated = sum(_date(row[0]) is not None for row in rows)
+        if dated and (best is None or dated > best[1]):
+            best = rows, dated
+    if best is None:
+        raise DataError("Farside: no flow table found on the page.")
+    rows = best[0]
+    first = next(i for i, row in enumerate(rows) if _date(row[0]) is not None)
+    width = max(len(row) for row in rows[first:] if _date(row[0]) is not None)
+    header = [row if len(row) == width else [""] * (width - len(row)) + row for row in rows[:first]]
+
+    def tickers_in(row: list[str]) -> int:
+        return sum(bool(TICKER.match(cell)) for cell in row[1:])
+
+    ticker_row = max(header, key=tickers_in, default=None)
+    if ticker_row is None or tickers_in(ticker_row) < 2:
+        raise DataError("Farside: fund tickers not found in the flow table.")
+    fee_row = next((row for row in header if row[0].lower().startswith("fee")), None)
+    total_col = next((i for row in header for i, cell in enumerate(row) if cell.lower() == "total"), None)
+
+    columns, fees, names = {}, {}, {}
+    for i in range(1, width):
+        ticker = ticker_row[i]
+        if i == total_col or not TICKER.match(ticker):
+            continue
+        name = ticker if ticker not in columns else f"{ticker} ({i})"
+        columns[i] = name
+        fees[name] = _fee(fee_row[i]) if fee_row and i < len(fee_row) else float("nan")
+        names[name] = FUND_NAMES.get(ticker, "")
+
+    records, dates = [], []
+    for row in rows[first:]:
+        date = _date(row[0])
+        if date is None or len(row) != width:
+            continue
+        dates.append(date)
+        records.append([flow_value(row[i]) for i in range(width)])
+    raw = pd.DataFrame(records, index=pd.DatetimeIndex(dates, name="date"))
+    raw = raw.loc[~raw.index.duplicated(keep="last")].sort_index()
+    flows = raw[list(columns)].rename(columns=columns)
+    has_data = flows.notna().any(axis=1)
+    flows = flows.loc[has_data]
+    total = raw.loc[has_data, total_col] if total_col is not None else flows.sum(axis=1, min_count=1)
+    total = total.where(total.notna(), flows.sum(axis=1, min_count=1)).rename("Total")
+    if flows.empty:
+        raise DataError("Farside: the flow table has no daily rows.")
+    return EtfFlows(flows, total, fees, names)
+
+
+def fetch_etf_flows(coin: str) -> EtfFlows:
+    from curl_cffi import requests as browser
+    from curl_cffi.requests.exceptions import RequestException as CurlRequestException
+
+    try:
+        response = browser.get(FARSIDE[coin], impersonate="chrome", timeout=30)
+        response.raise_for_status()
+    except CurlRequestException as exc:
+        raise DataError(f"farside.co.uk: {exc}") from exc
+    return parse_farside(response.text)
+
+
+@dataclass
+class Snapshot:
+    """Latest successful result of a full download, kept when a later refresh fails."""
+    refresh_after: float = 3600
+    value: object = field(default=None, init=False)
+    checked: float | None = field(default=None, init=False)
+    error: str | None = field(default=None, init=False)
+    lock: Lock = field(default_factory=Lock, init=False)
+
+    def read(self, fetch: Callable[[], object], *, force: bool = False) -> tuple[object, str | None]:
+        with self.lock:
+            if force or self.checked is None or monotonic() - self.checked >= self.refresh_after:
+                try:
+                    self.value = fetch()
+                except DataError as exc:
+                    if self.value is None:
+                        raise
+                    self.error = str(exc)
+                    self.checked = monotonic() - self.refresh_after + min(60, self.refresh_after)
+                else:
+                    self.error = None
+                    self.checked = monotonic()
+            return self.value, self.error

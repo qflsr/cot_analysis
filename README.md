@@ -20,6 +20,7 @@ Open http://localhost:8501. No account, token or subscription is needed.
 - **Actor detail**: long, short and spreading (when published) vs. price, weekly changes, number of traders (long, short, spreading), and the COT index (net position in % of open interest within its rolling 3-year range).
 - **Options impact**: compares the two reports on shared dates within the selected period. It shows options open interest in delta-adjusted futures equivalents (`combined − futures only`), its share of combined open interest, and the net position attributed to options for each actor. The share can rise when futures-only open interest falls, even if options open interest is unchanged.
 - **All report fields**: any numeric CFTC column vs. price, raw rows and CSV export.
+- **ETF flows** (BTC and ETH only): daily net flows of US spot ETFs from [Farside Investors](https://farside.co.uk/btc/) (US$ millions): latest day, cumulative since launch, last 7 days and month; net flows by day, week or month vs. price; cumulative flow by fund; a per-fund table (ticker, fee, cumulative, period total, average, best and worst day); flows over 1D–2M horizons vs. the price change; and ETF flows vs. the CME net position of the actors you pick (levels, or weekly changes with their correlation). New funds listed by Farside appear automatically.
 - **Cycles** (BTC and ETH only): price multiple since each Bitcoin cycle low by days since the low (log scale), ETH/BTC ratio for ETH, and a cycle summary table.
 
 The sidebar sets the market, report (futures + options or futures only), period (presets or a custom from–to range) and net position unit. All figures, including the title date, reflect the last report within the selected range.
@@ -60,7 +61,7 @@ Use a dedicated repository with only the app files (no virtual environment, work
 
 [Render Free](https://render.com/docs/free) stops the service after 15 minutes without traffic. The next visitor wakes it, and the app reloads its data because the cache is in memory. Streamlit Community Cloud also hibernates inactive apps. Test price-feed access from the deployed environment before sharing the URL.
 
-ETF flows are out of scope for this version.
+ETF flows are read from Farside's "all data" pages, which have no API: the app downloads the page at most once an hour when the ETF flows view is opened, and keeps the last good copy if a refresh fails. If Farside blocks the server (it uses bot protection), only that view is affected. Farside's data is "All rights reserved": the view credits the source; consider keeping a public deployment private.
 
 ## Tests
 
