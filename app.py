@@ -230,6 +230,11 @@ def clear_preset() -> None:
 
 def main() -> None:
     st.markdown(CSS, unsafe_allow_html=True)
+    if st.query_params.get("diag"):
+        import diagnostic
+
+        diagnostic.page()
+        return
     force = st.session_state.pop("force", False)
 
     with st.sidebar:

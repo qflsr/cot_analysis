@@ -322,5 +322,19 @@ class COTTests(unittest.TestCase):
         names = {trace.get("name") for trace in json.loads(app.get("plotly_chart")[2].proto.spec)["data"]}
         self.assertIn("ETF net flow, week", names)
 
+    def test_diagnostic_page_is_reachable_and_expiries_are_last_fridays(self):
+        from diagnostic import last_fridays, run_check
+
+        for friday in last_fridays(3):
+            self.assertEqual(friday.weekday(), 4)
+            self.assertNotEqual((friday + pd.Timedelta(days=7)).month, friday.month)
+        failed = run_check(("Test", "broken", lambda: 1 / 0))
+        self.assertEqual(failed["Status"], "FAILED")
+        app = AppTest.from_file("app.py", default_timeout=30)
+        app.query_params["diag"] = "1"
+        app.run()
+        self.assertFalse(app.exception)
+        self.assertEqual(app.title[0].value, "Data source check")
+
 if __name__ == "__main__":
     unittest.main()
