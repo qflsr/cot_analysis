@@ -853,12 +853,16 @@ def main() -> None:
             st.subheader("CME curve today",
                          help="Each listed monthly contract against spot. Exact expiries, so this is the most "
                               "precise basis reading.")
-            spot_now = spot["open"].dropna().iloc[-1]
-            table, _ = snapshot_cache(f"curve:{coin}").read(lambda: derivatives.curve(coin, spot_now), force=force)
+            table, _ = snapshot_cache(f"curve:{coin}").read(lambda: derivatives.curve(coin, spot["open"]),
+                                                            force=force)
             if isinstance(table, pd.DataFrame) and not table.empty:
                 st.table(table.style.format({"Expiry": "{:%d %b %Y}", "Days": "{:.0f}", "Price": "{:,.0f}",
+                                             "Price date": "{:%d %b}", "Spot then": "{:,.0f}",
                                              "Premium (%)": "{:+.2f}%", "Annualised basis (%)": "{:.1f}%"},
                                             na_rep="—").hide(axis="index"))
+                st.caption("Each contract is compared with spot at the time of its own last price. Far months "
+                           "trade rarely: a 'stale price' can be days old and less reliable. Not annualised within "
+                           f"{derivatives.MIN_DAYS} days of expiry.")
             else:
                 st.caption("Monthly contracts unavailable right now.")
 

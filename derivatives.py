@@ -20,7 +20,7 @@ HEADERS = {"User-Agent": "Mozilla/5.0 (cot-positioning)"}
 # CME daily settlement for crypto futures: 15:00 Chicago time. Expiry: 16:00 London on the last trade date.
 SETTLEMENT = (15, "America/Chicago")
 EXPIRY = (16, "Europe/London")
-MIN_DAYS = 7  # below this, annualising a tiny premium over a few days is mostly noise
+MIN_DAYS = 10  # below this, annualising a tiny premium over a few days is mostly noise
 FUTURES = {"BTC": "BTC=F", "ETH": "ETH=F"}
 SPOT = {"BTC": "BTC-USD", "ETH": "ETH-USD"}
 CME_START = {"BTC": pd.Timestamp("2017-12-17"), "ETH": pd.Timestamp("2021-02-07")}
@@ -166,29 +166,48 @@ def fetch_spot_hourly(coin: str, since: pd.Timestamp | None, start: pd.Timestamp
     return result.loc[~result.index.duplicated()].sort_index()
 
 
-def curve(coin: str, spot: float, months: int = 6) -> pd.DataFrame:
+def curve_table(quotes: list[tuple[str, pd.Timestamp, pd.Timestamp, float]], spot_hourly: pd.Series,
+                now: pd.Timestamp) -> pd.DataFrame:
+    """quotes: (contract, expiry, trade date of the last price, last price).
+
+    Each contract is compared with spot at the time of its own price: the settlement hour of its last trade
+    date (or now, for a session still open). Deferred months trade rarely, so their last price can be days
+    old; those rows are flagged.
+    """
+    spot = spot_hourly.dropna().sort_index()
+    newest = max((q[2] for q in quotes), default=None)
+    rows = []
+    for contract, expiry, date, price in quotes:
+        priced_at = min(at_local_hour(pd.DatetimeIndex([date]), SETTLEMENT)[0], now)
+        reference = spot.asof(priced_at) if not spot.empty and priced_at >= spot.index[0] else float("nan")
+        days = (at_local_hour(pd.DatetimeIndex([expiry]), EXPIRY)[0] - priced_at) / pd.Timedelta(days=1)
+        premium = 100 * (price / reference - 1)
+        rows.append({"Contract": contract, "Expiry": expiry, "Days": days, "Price": price,
+                     "Price date": date, "Spot then": reference, "Premium (%)": premium,
+                     "Annualised basis (%)": premium * 365 / days if days >= MIN_DAYS else float("nan"),
+                     "Note": "stale price" if date < newest else ""})
+    return pd.DataFrame(rows)
+
+
+def curve(coin: str, spot_hourly: pd.Series, months: int = 6) -> pd.DataFrame:
     """Current CME curve from the individual monthly contracts on Yahoo Finance."""
     import yfinance as yf
 
     today = _now().normalize()
     calendar = [e for e in expiries(today, today + pd.DateOffset(months=months)) if e >= today][:months]
-    now = _now()
-    rows = []
+    quotes = []
     for expiry in calendar:
         symbol = contract_symbol(coin, expiry)
         try:
-            history = yf.Ticker(symbol).history(period="5d", auto_adjust=False, timeout=10)
+            history = yf.Ticker(symbol).history(period="1mo", auto_adjust=False, timeout=10)
         except Exception:
             continue
+        history = history.dropna(subset=["Close"])
         if history.empty:
             continue
-        price = float(history["Close"].iloc[-1])
-        days = (at_local_hour(pd.DatetimeIndex([expiry]), EXPIRY)[0] - now) / pd.Timedelta(days=1)
-        premium = 100 * (price / spot - 1)
-        rows.append({"Contract": symbol.removesuffix(".CME"), "Expiry": expiry, "Days": days, "Price": price,
-                     "Premium (%)": premium,
-                     "Annualised basis (%)": premium * 365 / days if days >= MIN_DAYS else float("nan")})
-    return pd.DataFrame(rows)
+        date = pd.Timestamp(history.index[-1]).tz_localize(None).normalize()
+        quotes.append((symbol.removesuffix(".CME"), expiry, date, float(history["Close"].iloc[-1])))
+    return curve_table(quotes, spot_hourly, _now())
 
 
 def fetch_rates(since: pd.Timestamp | None) -> pd.DataFrame:

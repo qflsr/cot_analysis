@@ -471,5 +471,19 @@ class COTTests(unittest.TestCase):
         self.assertTrue(all(count <= 300 for count in seen))
         self.assertEqual(len(frame), len(seen))
 
+    def test_curve_compares_each_contract_with_spot_at_its_own_price_time(self):
+        from derivatives import curve_table
+
+        hours = pd.date_range("2026-12-10", "2026-12-17 14:00", freq="h")
+        spot = pd.Series(45000.0, index=hours)
+        spot.loc["2026-12-16 21:00"] = 45500.0  # settlement hour (15:00 Chicago) on 16 Dec
+        quotes = [("BTCZ26", pd.Timestamp("2026-12-24"), pd.Timestamp("2026-12-16"), 45500.0),
+                  ("BTCH27", pd.Timestamp("2027-03-25"), pd.Timestamp("2026-12-11"), 45450.0)]
+        table = curve_table(quotes, spot, pd.Timestamp("2026-12-17 14:30"))
+        self.assertAlmostEqual(table.loc[0, "Premium (%)"], 0)
+        self.assertTrue(pd.isna(table.loc[0, "Annualised basis (%)"]))
+        self.assertAlmostEqual(table.loc[1, "Premium (%)"], 1.0)
+        self.assertEqual(list(table["Note"]), ["", "stale price"])
+
 if __name__ == "__main__":
     unittest.main()
