@@ -132,12 +132,12 @@ def price_line(fig: go.Figure, price: pd.Series, label: str, quote_unit: str) ->
 
 
 def zero_line(fig: go.Figure) -> None:
-    fig.add_shape(type="line", xref="paper", x0=0, x1=1, yref="y", y0=0, y1=0,
+    fig.add_shape(type="line", xref="x domain", x0=0, x1=1, yref="y", y0=0, y1=0,
                   line=dict(color=theme.AXIS, width=1), layer="below")
 
 
 def band(fig: go.Figure, y0: float, y1: float, color: str) -> None:
-    fig.add_shape(type="rect", xref="paper", x0=0, x1=1, yref="y", y0=y0, y1=y1,
+    fig.add_shape(type="rect", xref="x domain", x0=0, x1=1, yref="y", y0=y0, y1=y1,
                   fillcolor=theme.rgba(color, 0.10), line_width=0, layer="below")
 
 
