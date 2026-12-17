@@ -336,5 +336,106 @@ class COTTests(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertEqual(app.title[0].value, "Data source check")
 
+    def test_cme_expiry_is_last_friday_moved_for_christmas_and_good_friday(self):
+        from derivatives import cme_expiry, front_contracts
+
+        cases = {(2026, 4): "2026-04-24", (2026, 9): "2026-09-25", (2025, 12): "2025-12-26",
+                 (2026, 12): "2026-12-24", (2024, 3): "2024-03-28", (2026, 2): "2026-02-27"}
+        for (year, month), expected in cases.items():
+            self.assertEqual(cme_expiry(year, month), pd.Timestamp(expected))
+        fronts = front_contracts(pd.DatetimeIndex(["2026-12-17", "2026-12-24"]))
+        self.assertEqual(list(fronts), [pd.Timestamp("2026-12-24"), pd.Timestamp("2027-01-29")])
+
+    def test_basis_uses_spot_at_settlement_hour_and_skips_last_days(self):
+        from derivatives import basis_frame
+
+        futures = pd.Series([101.0, 101.0, 100.2], index=pd.DatetimeIndex(["2026-12-01", "2026-07-01", "2026-12-21"]))
+        hours = pd.date_range("2026-06-30", "2026-12-22", freq="h")
+        spot = pd.Series(50.0, index=hours)
+        spot.loc["2026-12-01 21:00"] = 100.0   # 15:00 Chicago in winter (CST)
+        spot.loc["2026-07-01 20:00"] = 100.0   # 15:00 Chicago in summer (CDT)
+        spot.loc["2026-12-21 21:00"] = 100.0
+        frame = basis_frame(futures, spot)
+        self.assertEqual(list(frame["Spot"]), [100.0, 100.0, 100.0])
+        winter = frame.loc["2026-12-01"]
+        self.assertEqual(winter["Expiry"], pd.Timestamp("2026-12-24"))
+        self.assertAlmostEqual(winter["Premium (%)"], 1.0)
+        self.assertAlmostEqual(winter["Annualised basis (%)"], 365 / winter["Days to expiry"])
+        self.assertTrue(22.7 < winter["Days to expiry"] < 22.9)
+        self.assertTrue(pd.isna(frame.loc["2026-12-21", "Annualised basis (%)"]))
+
+    def test_funding_is_annualised_per_day_and_weighted_by_open_interest(self):
+        from derivatives import _events, daily_funding, weighted_funding
+
+        events = _events([0, 8 * 3_600_000, 16 * 3_600_000], ["0.0001", "0.0001", "0.0001"], [8, 8, 8])
+        self.assertAlmostEqual(daily_funding(events).iloc[0], 100 * 0.0001 * 3 * 365)
+        daily = pd.DataFrame({"A": [10.0, 10.0], "B": [20.0, float("nan")]})
+        weighted = weighted_funding(daily, {"A": 1.0, "B": 3.0})
+        self.assertEqual(list(weighted), [17.5, 10.0])
+
+    def test_binance_files_are_read_and_missing_days_skipped(self):
+        import io as bytes_io
+        import zipfile
+
+        from derivatives import binance_funding
+
+        buffer = bytes_io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as archive:
+            archive.writestr("f.csv", "calc_time,funding_interval_hours,last_funding_rate\n"
+                                      "1764547200000,8,0.0001\n1764576000000,8,-0.0002\n")
+        content = buffer.getvalue()
+
+        class Reply:
+            def __init__(self, url):
+                self.status_code = 200 if "monthly" in url else 404
+                self.content = content
+
+            def raise_for_status(self):
+                pass
+
+        with patch("derivatives.requests.get", side_effect=lambda url, **kw: Reply(url)), \
+                patch("derivatives._now", return_value=pd.Timestamp("2027-01-05")):
+            events = binance_funding("BTCUSDT", pd.Timestamp("2026-12-03"), pd.Timestamp("2019-09-01"))
+        self.assertEqual(len(events), 2)
+        self.assertAlmostEqual(events["hourly"].iloc[1], -0.0002 / 8)
+
+    def test_basis_view_renders_with_available_sources(self):
+        btc = next(m for m in FEATURED if m.ticker == "BTC")
+        dates = pd.date_range("2024-01-02", "2026-12-15", freq="7D")
+        cot = pd.DataFrame({OI: 20000, "lev_money_positions_long": 5000, "lev_money_positions_short": 9000,
+                            "asset_mgr_positions_long": 6000, "asset_mgr_positions_short": 1000,
+                            "contract_units": "(5 Bitcoins)"}, index=pd.DatetimeIndex(dates, name="date"))
+        days = pd.date_range("2017-12-18", "2026-12-16")
+        prices = pd.DataFrame({"close": 100.0}, index=pd.DatetimeIndex(days, name="date"))
+        futures = pd.DataFrame({"close": 101.0}, index=pd.DatetimeIndex(days, name="date"))
+        hours = pd.date_range("2017-12-18", "2026-12-17", freq="h")
+        spot = pd.DataFrame({"open": 100.0}, index=pd.DatetimeIndex(hours, name="time"))
+        rates = pd.DataFrame({"close": 4.0}, index=pd.DatetimeIndex(days, name="date"))
+        funding = pd.DataFrame({"hourly": 0.00001}, index=pd.DatetimeIndex(hours[-2000:], name="time"))
+
+        def fetch_funding(venue, coin, since):
+            if venue == "OKX":
+                raise DataError("blocked")
+            return funding
+
+        curve = pd.DataFrame([{"Contract": "BTCF27", "Expiry": pd.Timestamp("2027-01-29"), "Days": 43.0,
+                               "Price": 101.0, "Premium (%)": 1.0, "Annualised basis (%)": 8.5}])
+        with (patch("market_data.FEATURED", (btc,)),
+              patch("market_data.fetch_cot", return_value=cot),
+              patch("market_data.fetch_crypto_history", return_value=prices),
+              patch("derivatives.fetch_futures", return_value=futures),
+              patch("derivatives.fetch_spot_hourly", return_value=spot),
+              patch("derivatives.fetch_rates", return_value=rates),
+              patch("derivatives.fetch_funding", side_effect=fetch_funding),
+              patch("derivatives.open_interest", return_value={"Binance": 3.0, "Deribit": 1.0}),
+              patch("derivatives.curve", return_value=curve)):
+            app = AppTest.from_file("app.py", default_timeout=60).run()
+            app.segmented_control(key="view").set_value("Basis & funding").run()
+        self.assertFalse(app.exception)
+        self.assertIn("basis & funding", app.title[0].value)
+        names = {trace.get("name") for trace in json.loads(app.get("plotly_chart")[0].proto.spec)["data"]}
+        self.assertTrue({"CME basis (annualised)", "Funding (OI-weighted)", "3-month T-bill"} <= names)
+        self.assertTrue(any("Binance 75%" in caption.value for caption in app.caption))
+
 if __name__ == "__main__":
     unittest.main()

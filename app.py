@@ -1,4 +1,5 @@
 import logging
+from concurrent.futures import ThreadPoolExecutor
 from functools import partial
 from html import escape
 
@@ -10,6 +11,7 @@ from plotly.subplots import make_subplots
 from analytics import (ACTORS, OI_ROW, PRICE_ROW, at_report_dates, changes, comparison, cot_index, cycle_paths,
                        cycle_table, cycle_windows, etf_changes, etf_summary, holders, numeric, positions,
                        trader_counts, weekly_correlation)
+import derivatives
 import theme
 from market_data import (CRYPTO, FARSIDE, FEATURED, HALVINGS, REPORTS, DataError, EtfFlows, History, Market,
                          Snapshot, catalog, contract_size, fetch_cot, fetch_crypto_history, fetch_etf_flows,
@@ -48,6 +50,16 @@ def price_cache(ticker: str) -> History:
 
 @st.cache_resource(max_entries=4)
 def etf_cache(coin: str) -> Snapshot:
+    return Snapshot()
+
+
+@st.cache_resource(max_entries=16)
+def funding_cache(venue: str, coin: str) -> History:
+    return History(overlap_days=1)
+
+
+@st.cache_resource(max_entries=8)
+def snapshot_cache(name: str) -> Snapshot:
     return Snapshot()
 
 
@@ -338,7 +350,7 @@ def main() -> None:
     amount_digits = 1 if unit == coin and size and size < 1 else 0
 
     title = st.empty()
-    views = VIEWS + (["Cycles", "ETF flows"] if market.ticker in ("BTC", "ETH") else [])
+    views = VIEWS + (["Cycles", "ETF flows", "Basis & funding"] if market.ticker in ("BTC", "ETH") else [])
     if st.session_state.get("view") not in views:
         st.session_state["view"] = "Overview"
     view = st.segmented_control("View", views, key="view", label_visibility="collapsed",
@@ -717,6 +729,198 @@ def main() -> None:
             st.caption("Correlation of weekly changes with weekly ETF flows over the selected period: "
                        + " · ".join(notes) + ". Values near +1 or −1 mean the two move together or opposite; "
                        "this is not evidence of cause.")
+
+    elif view == "Basis & funding":
+        coin = market.ticker
+        basis = pd.DataFrame()
+        with st.spinner("Loading CME futures and hourly spot prices (the first load can take a minute)…"):
+            try:
+                futures, warn_futures = price_cache(f"cme:{coin}").read(
+                    partial(derivatives.fetch_futures, coin), force=force)
+                spot, warn_spot = price_cache(f"spot_hourly:{coin}").read(
+                    lambda since: derivatives.fetch_spot_hourly(coin, since, derivatives.CME_START[coin]),
+                    force=force)
+                for warn in (warn_futures, warn_spot):
+                    if warn:
+                        data_warning("A price refresh failed. Showing cached prices for the basis.", warn)
+                basis = derivatives.basis_frame(futures["close"], spot["open"])
+            except DataError as exc:
+                data_warning("CME basis unavailable (Yahoo Finance or Coinbase did not answer).", exc)
+            try:
+                rates, _ = price_cache("^IRX").read(derivatives.fetch_rates, force=force)
+                tbill = rates["close"]
+            except DataError as exc:
+                LOGGER.warning("T-bill unavailable %s", exc)
+                tbill = pd.Series(dtype=float)
+        with st.spinner("Loading perpetual funding rates…"):
+            caches = {venue: funding_cache(venue, coin) for venue in derivatives.VENUES}
+
+            def load(venue: str):
+                try:
+                    events, warn = caches[venue].read(partial(derivatives.fetch_funding, venue, coin), force=force)
+                    return venue, derivatives.daily_funding(events), warn
+                except DataError as exc:
+                    return venue, None, str(exc)
+
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                loaded = list(pool.map(load, derivatives.VENUES))
+            weights, _ = snapshot_cache(f"oi:{coin}").read(partial(derivatives.open_interest, coin), force=force)
+        daily = pd.DataFrame({venue: series for venue, series, _ in loaded if series is not None and len(series)})
+        failed = {venue: warn for venue, series, warn in loaded if series is None}
+        for venue, warn in failed.items():
+            LOGGER.warning("Funding %s unavailable %s", venue, warn)
+        if basis.empty and daily.empty:
+            st.info("Neither the CME basis nor any funding source is available right now. Try again later.")
+            return
+        weighted = derivatives.weighted_funding(daily, weights) if not daily.empty else pd.Series(dtype=float)
+
+        newest = max(s.dropna().index[-1] for s in (basis.get("Premium (%)", pd.Series(dtype=float)), weighted)
+                     if s.notna().any())
+        data_end = newest.normalize() if end >= raw.index[-1] else end
+        title.title(f"{coin} basis & funding · as of {data_end:%d %b %Y}")
+        span = slice(start, data_end + pd.Timedelta(hours=23))
+        smooth = st.segmented_control("Smoothing", ["Daily", "7-day average"], key="basis_smooth",
+                                      label_visibility="collapsed", on_change=keep_selection,
+                                      args=("basis_smooth", "7-day average")) or "7-day average"
+
+        def smoothed(series: pd.Series) -> pd.Series:
+            series = series.dropna()
+            return series.rolling("7D").mean() if smooth != "Daily" else series
+
+        annual = basis.get("Annualised basis (%)", pd.Series(dtype=float)).loc[:data_end]
+        premium = basis.get("Premium (%)", pd.Series(dtype=float)).loc[:data_end]
+        funding7 = weighted.loc[:data_end].dropna().rolling("7D").mean()
+        bill = tbill.loc[:data_end].dropna()
+        last_annual = annual.dropna()
+        last_bill = bill.iloc[-1] if len(bill) else float("nan")
+        items = []
+        if len(last_annual):
+            row = basis.loc[last_annual.index[-1]]
+            items.append((f"CME basis, annualised ({last_annual.index[-1]:%d %b})", f"{last_annual.iloc[-1]:.1f}%",
+                          float("nan"), f"Premium {row['Premium (%)']:+.2f}% · {row['Days to expiry']:.0f} days "
+                                        f"to {row['Expiry']:%d %b} expiry"))
+            spread = last_annual.iloc[-1] - last_bill
+            items.append(("Basis minus 3-month T-bill", f"{spread:+.1f} pp", spread,
+                          f"T-bill {last_bill:.2f}%" if pd.notna(last_bill) else ""))
+        if len(funding7):
+            items.append(("Funding, OI-weighted (7-day avg)", f"{funding7.iloc[-1]:.1f}%", funding7.iloc[-1],
+                          "Longs pay shorts" if funding7.iloc[-1] > 0 else "Shorts pay longs"))
+        cards(items)
+        st.caption("Basis: CME front-month close (Yahoo Finance) vs Coinbase spot at the 15:00 Chicago settlement "
+                   f"hour; not annualised within {derivatives.MIN_DAYS} days of expiry. Funding: perpetual swaps, "
+                   "annualised, weighted by each venue's current open interest.")
+
+        st.subheader(f"Basis, funding and T-bill (% per year){price_comparison}",
+                     help="A basis trade buys spot (or an ETF) and sells CME futures: it earns the basis. "
+                          "It is attractive when the basis is well above the T-bill yield. Funding is what "
+                          "leveraged longs pay on perpetual swaps.")
+        fig = figure(percent=True)
+        line(fig, smoothed(annual).loc[span], "CME basis (annualised)", theme.BLUE, 1, suffix="%")
+        if len(weighted):
+            line(fig, smoothed(weighted).loc[span], "Funding (OI-weighted)", theme.AMBER, 1, suffix="%")
+        if len(bill):
+            line(fig, bill.loc[span], "3-month T-bill", theme.TEAL, 2, dash="dash", width=2, suffix="%")
+        zero_line(fig)
+        price_line(fig, daily_price.loc[start:data_end] if not daily_price.empty else daily_price,
+                   price_label, quote_unit)
+        show(fig, key="basis_main")
+
+        if not daily.empty:
+            share = {v: w / sum(weights.values()) for v, w in weights.items()} if weights else {}
+            st.subheader("Funding by venue (% per year)",
+                         help="Venues differ: a large gap between them is itself a signal. Binance files are "
+                              "published the next day; OKX only keeps about three months.")
+            venues = list(daily.columns)
+            chosen_venues = st.pills("Venues", venues, selection_mode="multi", default=venues,
+                                     key=f"funding_venues_{coin}", label_visibility="collapsed")
+            venue_colors = dict(zip(venues, [theme.ROSE, theme.TEAL, theme.VIOLET, theme.EMERALD]))
+            fig = figure(height=360, percent=True)
+            for venue in chosen_venues:
+                line(fig, smoothed(daily[venue]).loc[span], venue, venue_colors[venue], 1, width=2, suffix="%")
+            zero_line(fig)
+            show(fig, key="funding_venues")
+            notes = [f"{venue} {share[venue]:.0%}" for venue in sorted(share, key=share.get, reverse=True)]
+            missing = [v for v in derivatives.VENUES if v not in daily.columns] + ["Bybit (blocks US servers)"]
+            st.caption(("Weights (current open interest): " + ", ".join(notes) + ". " if notes else "")
+                       + "Not available here: " + ", ".join(missing) + ".")
+
+        if not premium.empty:
+            st.subheader("CME curve today",
+                         help="Each listed monthly contract against spot. Exact expiries, so this is the most "
+                              "precise basis reading.")
+            spot_now = spot["open"].dropna().iloc[-1]
+            table, _ = snapshot_cache(f"curve:{coin}").read(lambda: derivatives.curve(coin, spot_now), force=force)
+            if isinstance(table, pd.DataFrame) and not table.empty:
+                st.table(table.style.format({"Expiry": "{:%d %b %Y}", "Days": "{:.0f}", "Price": "{:,.0f}",
+                                             "Premium (%)": "{:+.2f}%", "Annualised basis (%)": "{:.1f}%"},
+                                            na_rep="—").hide(axis="index"))
+            else:
+                st.caption("Monthly contracts unavailable right now.")
+
+        if not annual.dropna().empty:
+            st.subheader("Basis vs. CME positioning",
+                         help="Weekly: basis averaged over the 7 days to each report date. Leveraged funds' "
+                              "shorts tend to rise with the basis when the basis trade is popular.")
+            left, right = st.columns([3, 2])
+            with left:
+                chosen = st.pills("Positions", names, selection_mode="multi", default=names[:2],
+                                  key=f"basis_actors_{market.family}", label_visibility="collapsed")
+            with right:
+                with_etf = st.toggle("Add weekly ETF flows", key="basis_etf")
+            weekly_basis = at_report_dates(annual.dropna().rolling("7D").mean(), hist.index)
+            fig = figure()
+            nets = {}
+            for actor in chosen:
+                nets[actor] = groups[actor]["Net / OI"] if percent else groups[actor]["Net"] * factor
+                line(fig, nets[actor].loc[window], actor, colors[actor], 1 if percent else amount_digits,
+                     suffix="%" if percent else "")
+            fig.add_trace(go.Scatter(x=weekly_basis.loc[window].index, y=weekly_basis.loc[window],
+                                     name="CME basis (annualised)", mode="lines",
+                                     line=dict(color=theme.PRICE, width=2, dash="dot"),
+                                     hovertemplate="%{y:.1f}%<extra></extra>"), secondary_y=True)
+            fig.update_yaxes(visible=True, side="right", showgrid=False, tickfont_color=theme.PRICE, nticks=6,
+                             ticksuffix="%", title_text="Basis, % per year", title_font_color=theme.PRICE,
+                             secondary_y=True)
+            unit_name = "% of open interest" if percent else amount_unit
+            fig.update_yaxes(title_text=f"CME net, {unit_name}", secondary_y=False)
+            zero_line(fig)
+            show(fig, key="basis_vs_cot")
+            corr = [f"{actor} {c:+.2f}" for actor, net in nets.items()
+                    if pd.notna(c := weekly_correlation(weekly_basis.diff().loc[window], net.diff().loc[window]))]
+            if corr:
+                st.caption("Correlation of weekly changes with the basis over the selected period: "
+                           + " · ".join(corr) + ". This is not evidence of cause.")
+            if with_etf:
+                try:
+                    etf, _ = etf_cache(coin).read(partial(fetch_etf_flows, coin), force=force)
+                    flows = at_report_dates(etf.total.fillna(0).cumsum(), hist.index).diff().loc[window]
+                    fig = figure(height=340)
+                    fig.add_trace(go.Bar(x=flows.index, y=flows, name="ETF net flow, week", opacity=0.6,
+                                         marker_color=[theme.UP if v >= 0 else theme.DOWN for v in flows.fillna(0)],
+                                         hovertemplate="%{y:+,.0f} US$ m<extra></extra>"), secondary_y=False)
+                    fig.add_trace(go.Scatter(x=weekly_basis.loc[window].index, y=weekly_basis.loc[window],
+                                             name="CME basis (annualised)", mode="lines",
+                                             line=dict(color=theme.PRICE, width=2, dash="dot"),
+                                             hovertemplate="%{y:.1f}%<extra></extra>"), secondary_y=True)
+                    fig.update_yaxes(visible=True, side="right", showgrid=False, ticksuffix="%",
+                                     tickfont_color=theme.PRICE, secondary_y=True)
+                    zero_line(fig)
+                    show(fig, key="basis_vs_etf")
+                except DataError as exc:
+                    data_warning("ETF flows unavailable from Farside.", exc)
+
+        with st.expander("Data checks"):
+            if not basis.empty:
+                shown = basis.loc[start:data_end]
+                st.write(f"Basis days in the period: {len(shown):,}; without a matching spot hour: "
+                         f"{shown['Spot'].isna().sum():,}; not annualised (within {derivatives.MIN_DAYS} days of "
+                         f"expiry): {(shown['Days to expiry'] < derivatives.MIN_DAYS).sum():,}.")
+                st.dataframe(shown.sort_index(ascending=False).head(30), width="stretch")
+            if not daily.empty:
+                st.write("Funding history per venue: " + ", ".join(
+                    f"{v} from {daily[v].first_valid_index():%b %Y}" for v in daily))
+            if failed:
+                st.write("Funding sources that failed: " + ", ".join(failed))
 
     elif view == "Options impact":
         try:

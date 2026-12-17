@@ -1,0 +1,354 @@
+"""CME basis and perpetual funding: downloads and calculations.
+
+Basis: CME front-month futures close (Yahoo Finance) against the Coinbase spot price at the same hour.
+Funding: perpetual funding rates from several venues, annualised, plus an open-interest-weighted average.
+"""
+from __future__ import annotations
+
+import io
+import zipfile
+from concurrent.futures import ThreadPoolExecutor
+
+import pandas as pd
+import requests
+from dateutil.easter import easter
+
+from market_data import DataError
+
+HEADERS = {"User-Agent": "Mozilla/5.0 (cot-positioning)"}
+# CME daily settlement for crypto futures: 15:00 Chicago time. Expiry: 16:00 London on the last trade date.
+SETTLEMENT = (15, "America/Chicago")
+EXPIRY = (16, "Europe/London")
+MIN_DAYS = 7  # below this, annualising a tiny premium over a few days is mostly noise
+FUTURES = {"BTC": "BTC=F", "ETH": "ETH=F"}
+SPOT = {"BTC": "BTC-USD", "ETH": "ETH-USD"}
+CME_START = {"BTC": pd.Timestamp("2017-12-17"), "ETH": pd.Timestamp("2021-02-07")}
+MONTH_CODES = "FGHJKMNQUVXZ"
+VENUES = {  # venue: (symbol per coin, first day of history to request)
+    "Binance": ({"BTC": "BTCUSDT", "ETH": "ETHUSDT"}, pd.Timestamp("2019-09-01")),
+    "OKX": ({"BTC": "BTC-USDT-SWAP", "ETH": "ETH-USDT-SWAP"}, None),
+    "Deribit": ({"BTC": "BTC-PERPETUAL", "ETH": "ETH-PERPETUAL"}, pd.Timestamp("2019-05-01")),
+    "Hyperliquid": ({"BTC": "BTC", "ETH": "ETH"}, pd.Timestamp("2023-05-12")),
+}
+
+
+def get_json(url: str, params: dict | None = None, payload: dict | None = None):
+    try:
+        if payload is None:
+            response = requests.get(url, params=params, headers=HEADERS, timeout=(10, 30))
+        else:
+            response = requests.post(url, json=payload, headers=HEADERS, timeout=(10, 30))
+        response.raise_for_status()
+        return response.json()
+    except (requests.RequestException, ValueError) as exc:
+        raise DataError(f"{requests.utils.urlparse(url).hostname}: {exc}") from exc
+
+
+def _ms(timestamp: pd.Timestamp) -> int:
+    return int(pd.Timestamp(timestamp).tz_localize(None).timestamp() * 1000)
+
+
+def _now() -> pd.Timestamp:
+    return pd.Timestamp.now(tz="UTC").tz_localize(None)
+
+
+# --- CME calendar ------------------------------------------------------------------------------------------
+
+def cme_expiry(year: int, month: int) -> pd.Timestamp:
+    """Last trade date: last Friday of the month, the day before if it is Christmas or Good Friday."""
+    last_day = pd.Timestamp(year=year, month=month, day=1) + pd.offsets.MonthEnd(0)
+    friday = last_day - pd.Timedelta(days=(last_day.weekday() - 4) % 7)
+    holidays = {pd.Timestamp(year=year, month=12, day=25), pd.Timestamp(easter(year)) - pd.Timedelta(days=2)}
+    return friday - pd.Timedelta(days=1) if friday in holidays else friday
+
+
+def expiries(start: pd.Timestamp, end: pd.Timestamp) -> pd.DatetimeIndex:
+    months = pd.period_range(start.to_period("M"), (end + pd.DateOffset(months=2)).to_period("M"), freq="M")
+    return pd.DatetimeIndex([cme_expiry(p.year, p.month) for p in months])
+
+
+def at_local_hour(dates: pd.DatetimeIndex, rule: tuple[int, str]) -> pd.DatetimeIndex:
+    """Each date at a local clock hour, as naive UTC."""
+    hour, zone = rule
+    local = (dates.normalize() + pd.Timedelta(hours=hour)).tz_localize(zone)
+    return local.tz_convert("UTC").tz_localize(None)
+
+
+def front_contracts(dates: pd.DatetimeIndex) -> pd.Series:
+    """Expiry of the front month on each trade date: the first last-trade date after that day.
+
+    On a last trade date the settlement (15:00 Chicago) comes after expiry (16:00 London), so the
+    quoted front month is already the next contract.
+    """
+    if dates.empty:
+        return pd.Series(dtype="datetime64[ns]")
+    calendar = expiries(dates.min(), dates.max())
+    position = calendar.searchsorted(dates.normalize(), side="right")
+    return pd.Series(calendar[position], index=dates)
+
+
+def contract_symbol(root: str, expiry: pd.Timestamp) -> str:
+    return f"{root}{MONTH_CODES[expiry.month - 1]}{expiry:%y}.CME"
+
+
+# --- basis -------------------------------------------------------------------------------------------------
+
+def basis_frame(futures: pd.Series, spot_hourly: pd.Series) -> pd.DataFrame:
+    """Daily CME basis.
+
+    futures: front-month daily close by trade date. spot_hourly: spot price at the start of each UTC hour.
+    Premium (%) = futures / spot - 1 with spot taken at the CME settlement hour.
+    Annualised (%) = premium x 365 / days to expiry; left empty within MIN_DAYS of expiry.
+    """
+    futures = futures.dropna().sort_index()
+    futures = futures.loc[~futures.index.duplicated(keep="last")]
+    settle = at_local_hour(futures.index, SETTLEMENT)
+    spot = spot_hourly.dropna().sort_index()
+    spot = spot.loc[~spot.index.duplicated(keep="last")].reindex(settle).to_numpy()
+    expiry = front_contracts(futures.index)
+    expiry_time = at_local_hour(pd.DatetimeIndex(expiry.to_numpy()), EXPIRY)
+    days = (expiry_time - settle) / pd.Timedelta(days=1)
+    frame = pd.DataFrame({"Futures": futures.to_numpy(), "Spot": spot, "Expiry": expiry.to_numpy(),
+                          "Days to expiry": days}, index=futures.index)
+    frame["Premium (%)"] = 100 * (frame["Futures"] / frame["Spot"] - 1)
+    frame["Annualised basis (%)"] = (frame["Premium (%)"] * 365 / frame["Days to expiry"]).where(
+        frame["Days to expiry"] >= MIN_DAYS)
+    return frame
+
+
+def fetch_futures(coin: str, since: pd.Timestamp | None) -> pd.DataFrame:
+    from market_data import yahoo_daily
+
+    start = CME_START[coin] if since is None else since
+    return yahoo_daily(FUTURES[coin], start, _now().normalize())
+
+
+def fetch_spot_hourly(coin: str, since: pd.Timestamp | None, start: pd.Timestamp) -> pd.DataFrame:
+    """Coinbase hourly candles (open price at the start of each hour), 300 per request."""
+    url = f"https://api.exchange.coinbase.com/products/{SPOT[coin]}/candles"
+    first = (start if since is None else since).floor("h")
+    end = _now().floor("h")
+    chunks = []
+    cursor = first
+    while cursor < end:
+        stop = min(end, cursor + pd.Timedelta(hours=300))
+        chunks.append((cursor, stop))
+        cursor = stop
+
+    def page(window):
+        a, b = window
+        return get_json(url, {"granularity": 3600, "start": f"{a:%Y-%m-%dT%H:%M:%SZ}", "end": f"{b:%Y-%m-%dT%H:%M:%SZ}"})
+
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        rows = [row for result in pool.map(page, chunks) for row in result]
+    if not rows:
+        raise DataError(f"Coinbase returned no hourly prices for {SPOT[coin]}.")
+    candles = pd.DataFrame(rows, columns=["time", "low", "high", "open", "close", "volume"])
+    result = candles[["open"]].set_index(pd.DatetimeIndex(pd.to_datetime(candles["time"], unit="s"), name="time"))
+    return result.loc[~result.index.duplicated()].sort_index()
+
+
+def curve(coin: str, spot: float, months: int = 6) -> pd.DataFrame:
+    """Current CME curve from the individual monthly contracts on Yahoo Finance."""
+    import yfinance as yf
+
+    today = _now().normalize()
+    calendar = [e for e in expiries(today, today + pd.DateOffset(months=months)) if e >= today][:months]
+    now = _now()
+    rows = []
+    for expiry in calendar:
+        symbol = contract_symbol(coin, expiry)
+        try:
+            history = yf.Ticker(symbol).history(period="5d", auto_adjust=False, timeout=10)
+        except Exception:
+            continue
+        if history.empty:
+            continue
+        price = float(history["Close"].iloc[-1])
+        days = (at_local_hour(pd.DatetimeIndex([expiry]), EXPIRY)[0] - now) / pd.Timedelta(days=1)
+        premium = 100 * (price / spot - 1)
+        rows.append({"Contract": symbol.removesuffix(".CME"), "Expiry": expiry, "Days": days, "Price": price,
+                     "Premium (%)": premium,
+                     "Annualised basis (%)": premium * 365 / days if days >= MIN_DAYS else float("nan")})
+    return pd.DataFrame(rows)
+
+
+def fetch_rates(since: pd.Timestamp | None) -> pd.DataFrame:
+    """US 13-week T-bill yield (%), the cash return a basis trade has to beat."""
+    from market_data import yahoo_daily
+
+    return yahoo_daily("^IRX", pd.Timestamp("2017-12-01") if since is None else since, _now().normalize())
+
+
+# --- funding -----------------------------------------------------------------------------------------------
+# Each fetcher returns raw events: index = funding time (UTC), column "hourly" = rate per hour of exposure.
+
+def _events(times, rates, hours) -> pd.DataFrame:
+    frame = pd.DataFrame({"hourly": pd.to_numeric(pd.Series(list(rates)), errors="coerce").to_numpy()
+                          / pd.Series(list(hours), dtype=float).to_numpy()},
+                         index=pd.DatetimeIndex(pd.to_datetime(list(times), unit="ms"), name="time"))
+    frame = frame.dropna()
+    return frame.loc[~frame.index.duplicated(keep="last")].sort_index()
+
+
+def _binance_file(url: str) -> pd.DataFrame | None:
+    response = requests.get(url, headers=HEADERS, timeout=(10, 30))
+    if response.status_code == 404:
+        return None
+    try:
+        response.raise_for_status()
+        archive = zipfile.ZipFile(io.BytesIO(response.content))
+        frame = pd.read_csv(archive.open(archive.namelist()[0]))
+    except (requests.RequestException, zipfile.BadZipFile, ValueError) as exc:
+        raise DataError(f"data.binance.vision: {exc}") from exc
+    if not str(frame.columns[0]).replace("_", "").isalpha():  # some files have no header row
+        frame = pd.read_csv(archive.open(archive.namelist()[0]), header=None,
+                            names=["calc_time", "funding_interval_hours", "last_funding_rate"])
+    return frame
+
+
+def binance_funding(symbol: str, since: pd.Timestamp | None, first: pd.Timestamp) -> pd.DataFrame:
+    """Binance public data files: one per month, plus daily files for the current month when published."""
+    base = "https://data.binance.vision/data/futures/um"
+    start = (first if since is None else since).to_period("M")
+    this_month = _now().to_period("M")
+    urls = [f"{base}/monthly/fundingRate/{symbol}/{symbol}-fundingRate-{p}.zip"
+            for p in pd.period_range(start, this_month - 1, freq="M")]
+    urls += [f"{base}/daily/fundingRate/{symbol}/{symbol}-fundingRate-{d:%Y-%m-%d}.zip"
+             for d in pd.date_range(this_month.start_time, _now().normalize() - pd.Timedelta(days=1))]
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        frames = [f for f in pool.map(_binance_file, urls) if f is not None and not f.empty]
+    if not frames:
+        raise DataError(f"Binance files: no funding data for {symbol}.")
+    data = pd.concat(frames)
+    time = next(c for c in data if "time" in c.lower())
+    rate = next(c for c in data if "rate" in c.lower())
+    hours = data["funding_interval_hours"] if "funding_interval_hours" in data else pd.Series(8, index=data.index)
+    return _events(data[time], data[rate], hours)
+
+
+def okx_funding(inst: str, since: pd.Timestamp | None, first: pd.Timestamp | None) -> pd.DataFrame:
+    """OKX keeps about three months; pages go backwards in time."""
+    url = "https://www.okx.com/api/v5/public/funding-rate-history"
+    rows, after = [], None
+    for _ in range(10):
+        params = {"instId": inst, "limit": 100} | ({"after": after} if after else {})
+        page = get_json(url, params).get("data", [])
+        if not page:
+            break
+        rows += page
+        after = page[-1]["fundingTime"]
+        if since is not None and int(after) <= _ms(since):
+            break
+    if not rows:
+        raise DataError(f"OKX: no funding data for {inst}.")
+    times = sorted(int(r["fundingTime"]) for r in rows)
+    step = pd.Series(times).diff().median() / 3.6e6 if len(times) > 1 else 8
+    return _events([int(r["fundingTime"]) for r in rows], [r.get("realizedRate") or r["fundingRate"] for r in rows],
+                   [step] * len(rows))
+
+
+def deribit_funding(instrument: str, since: pd.Timestamp | None, first: pd.Timestamp) -> pd.DataFrame:
+    url = "https://www.deribit.com/api/v2/public/get_funding_rate_history"
+    start, end = (first if since is None else since), _now()
+    windows = []
+    while start < end:
+        stop = min(end, start + pd.Timedelta(days=30))
+        windows.append((start, stop))
+        start = stop
+
+    def page(window):
+        a, b = window
+        return get_json(url, {"instrument_name": instrument, "start_timestamp": _ms(a),
+                              "end_timestamp": _ms(b)}).get("result", [])
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        rows = [row for result in pool.map(page, windows) for row in result]
+    if not rows:
+        raise DataError(f"Deribit: no funding data for {instrument}.")
+    return _events([r["timestamp"] for r in rows], [r["interest_1h"] for r in rows], [1] * len(rows))
+
+
+def hyperliquid_funding(coin: str, since: pd.Timestamp | None, first: pd.Timestamp) -> pd.DataFrame:
+    url = "https://api.hyperliquid.xyz/info"
+    cursor, end, rows = _ms(first if since is None else since), _ms(_now()), []
+    for _ in range(200):
+        page = get_json(url, payload={"type": "fundingHistory", "coin": coin, "startTime": cursor})
+        if not page:
+            break
+        rows += page
+        last = max(int(r["time"]) for r in page)
+        if last <= cursor or last >= end - 3_600_000:
+            break
+        cursor = last + 1
+    if not rows:
+        raise DataError(f"Hyperliquid: no funding data for {coin}.")
+    return _events([r["time"] for r in rows], [r["fundingRate"] for r in rows], [1] * len(rows))
+
+
+FETCHERS = {"Binance": binance_funding, "OKX": okx_funding, "Deribit": deribit_funding,
+            "Hyperliquid": hyperliquid_funding}
+
+
+def fetch_funding(venue: str, coin: str, since: pd.Timestamp | None) -> pd.DataFrame:
+    symbols, first = VENUES[venue]
+    return FETCHERS[venue](symbols[coin], since, first)
+
+
+def open_interest(coin: str) -> dict[str, float]:
+    """Current perpetual open interest in US$ per venue; venues that fail are left out."""
+    symbols = {venue: VENUES[venue][0][coin] for venue in VENUES}
+
+    def binance():
+        for lag in (1, 2, 3):
+            day = _now().normalize() - pd.Timedelta(days=lag)
+            symbol = symbols["Binance"]
+            frame = _binance_file(f"https://data.binance.vision/data/futures/um/daily/metrics/{symbol}/"
+                                  f"{symbol}-metrics-{day:%Y-%m-%d}.zip")
+            column = next((c for c in frame if "open_interest_value" in c), None) if frame is not None else None
+            if column:
+                return float(frame[column].dropna().iloc[-1])
+        raise DataError("Binance metrics file not found")
+
+    def okx():
+        data = get_json("https://www.okx.com/api/v5/public/open-interest", {"instId": symbols["OKX"]})["data"]
+        return float(data[0]["oiUsd"])
+
+    def deribit():
+        data = get_json("https://www.deribit.com/api/v2/public/get_book_summary_by_instrument",
+                        {"instrument_name": symbols["Deribit"]})["result"][0]
+        # Inverse perpetual: open interest is quoted in US$.
+        return float(data["open_interest"])
+
+    def hyperliquid():
+        meta, contexts = get_json("https://api.hyperliquid.xyz/info", payload={"type": "metaAndAssetCtxs"})
+        names = [asset["name"] for asset in meta["universe"]]
+        context = contexts[names.index(symbols["Hyperliquid"])]
+        return float(context["openInterest"]) * float(context["markPx"])
+
+    result = {}
+    for venue, read in (("Binance", binance), ("OKX", okx), ("Deribit", deribit), ("Hyperliquid", hyperliquid)):
+        try:
+            result[venue] = read()
+        except (DataError, KeyError, IndexError, ValueError, TypeError, requests.RequestException):
+            continue
+    return result
+
+
+def daily_funding(events: pd.DataFrame) -> pd.Series:
+    """Annualised funding (%) per UTC day: mean hourly rate x 24 x 365."""
+    if events.empty:
+        return pd.Series(dtype=float)
+    return 100 * 24 * 365 * events["hourly"].resample("D").mean().dropna()
+
+
+def weighted_funding(daily: pd.DataFrame, weights: dict[str, float]) -> pd.Series:
+    """Average across venues using current open interest as weights, renormalised on each day to the venues
+    that have a value."""
+    columns = [c for c in daily if weights.get(c, 0) > 0]
+    if not columns:
+        return daily.mean(axis=1)
+    values = daily[columns]
+    w = pd.Series({c: weights[c] for c in columns})
+    present = values.notna().mul(w, axis=1)
+    return (values.fillna(0).mul(w, axis=1).sum(axis=1) / present.sum(axis=1)).where(present.sum(axis=1) > 0)
