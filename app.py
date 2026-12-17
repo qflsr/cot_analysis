@@ -733,6 +733,7 @@ def main() -> None:
     elif view == "Basis & funding":
         coin = market.ticker
         basis = pd.DataFrame()
+        basis_error = ""
         with st.spinner("Loading CME futures and hourly spot prices (the first load can take a minute)…"):
             try:
                 futures, warn_futures = price_cache(f"cme:{coin}").read(
@@ -745,7 +746,9 @@ def main() -> None:
                         data_warning("A price refresh failed. Showing cached prices for the basis.", warn)
                 basis = derivatives.basis_frame(futures["close"], spot["open"])
             except DataError as exc:
-                data_warning("CME basis unavailable (Yahoo Finance or Coinbase did not answer).", exc)
+                basis_error = str(exc)
+                data_warning("CME basis unavailable (Yahoo Finance or Coinbase did not answer). "
+                             "Details under Data checks.", exc)
             try:
                 rates, _ = price_cache("^IRX").read(derivatives.fetch_rates, force=force)
                 tbill = rates["close"]
@@ -921,8 +924,10 @@ def main() -> None:
             if not daily.empty:
                 st.write("Funding history per venue: " + ", ".join(
                     f"{v} from {daily[v].first_valid_index():%b %Y}" for v in daily))
+            if basis_error:
+                st.write(f"Basis error: {basis_error}")
             if failed:
-                st.write("Funding sources that failed: " + ", ".join(failed))
+                st.write("Funding sources that failed: " + "; ".join(f"{v}: {e}" for v, e in failed.items()))
 
     elif view == "Options impact":
         try:

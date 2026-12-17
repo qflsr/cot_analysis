@@ -6,6 +6,7 @@ Funding: perpetual funding rates from several venues, annualised, plus an open-i
 from __future__ import annotations
 
 import io
+import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 
@@ -33,16 +34,29 @@ VENUES = {  # venue: (symbol per coin, first day of history to request)
 }
 
 
-def get_json(url: str, params: dict | None = None, payload: dict | None = None):
-    try:
-        if payload is None:
-            response = requests.get(url, params=params, headers=HEADERS, timeout=(10, 30))
-        else:
-            response = requests.post(url, json=payload, headers=HEADERS, timeout=(10, 30))
-        response.raise_for_status()
-        return response.json()
-    except (requests.RequestException, ValueError) as exc:
-        raise DataError(f"{requests.utils.urlparse(url).hostname}: {exc}") from exc
+def get_json(url: str, params: dict | None = None, payload: dict | None = None, attempts: int = 4):
+    """GET (or POST with payload) a JSON document; waits and retries on rate limits and server errors."""
+    host = requests.utils.urlparse(url).hostname
+    for attempt in range(attempts):
+        try:
+            if payload is None:
+                response = requests.get(url, params=params, headers=HEADERS, timeout=(10, 30))
+            else:
+                response = requests.post(url, json=payload, headers=HEADERS, timeout=(10, 30))
+            if response.status_code == 429 or response.status_code >= 500:
+                if attempt < attempts - 1:
+                    time.sleep(float(response.headers.get("Retry-After") or 2 ** attempt))
+                    continue
+            response.raise_for_status()
+            return response.json()
+        except (requests.ConnectionError, requests.Timeout) as exc:
+            if attempt == attempts - 1:
+                raise DataError(f"{host}: {exc}") from exc
+            time.sleep(2 ** attempt)
+        except (requests.RequestException, ValueError) as exc:
+            detail = getattr(getattr(exc, "response", None), "text", "")[:200]
+            raise DataError(f"{host}: {exc} {detail}".strip()) from exc
+    raise DataError(f"{host}: no answer after {attempts} attempts")
 
 
 def _ms(timestamp: pd.Timestamp) -> int:
@@ -125,22 +139,25 @@ def fetch_futures(coin: str, since: pd.Timestamp | None) -> pd.DataFrame:
 
 
 def fetch_spot_hourly(coin: str, since: pd.Timestamp | None, start: pd.Timestamp) -> pd.DataFrame:
-    """Coinbase hourly candles (open price at the start of each hour), 300 per request."""
+    """Coinbase hourly candles (open price at the start of each hour).
+
+    Coinbase refuses requests spanning more than 300 candles, and both ends count: windows of 299 hours.
+    """
     url = f"https://api.exchange.coinbase.com/products/{SPOT[coin]}/candles"
     first = (start if since is None else since).floor("h")
     end = _now().floor("h")
     chunks = []
     cursor = first
     while cursor < end:
-        stop = min(end, cursor + pd.Timedelta(hours=300))
+        stop = min(end, cursor + pd.Timedelta(hours=298))
         chunks.append((cursor, stop))
-        cursor = stop
+        cursor = stop + pd.Timedelta(hours=1)
 
     def page(window):
         a, b = window
         return get_json(url, {"granularity": 3600, "start": f"{a:%Y-%m-%dT%H:%M:%SZ}", "end": f"{b:%Y-%m-%dT%H:%M:%SZ}"})
 
-    with ThreadPoolExecutor(max_workers=3) as pool:
+    with ThreadPoolExecutor(max_workers=2) as pool:
         rows = [row for result in pool.map(page, chunks) for row in result]
     if not rows:
         raise DataError(f"Coinbase returned no hourly prices for {SPOT[coin]}.")

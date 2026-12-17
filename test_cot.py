@@ -455,5 +455,21 @@ class COTTests(unittest.TestCase):
         self.assertEqual(len(events), 2)
         self.assertAlmostEqual(events["hourly"].iloc[0], 0.0001 / 8)
 
+    def test_coinbase_hourly_windows_stay_under_300_candles(self):
+        from derivatives import fetch_spot_hourly
+
+        seen = []
+
+        def reply(url, params=None, payload=None):
+            a, b = pd.Timestamp(params["start"]), pd.Timestamp(params["end"])
+            seen.append((b - a) / pd.Timedelta(hours=1) + 1)
+            return [[int(a.timestamp()), 1, 1, 100.0, 1, 1]]
+
+        with patch("derivatives.get_json", side_effect=reply), \
+                patch("derivatives._now", return_value=pd.Timestamp("2026-01-31 10:30")):
+            frame = fetch_spot_hourly("BTC", None, pd.Timestamp("2026-01-01"))
+        self.assertTrue(all(count <= 300 for count in seen))
+        self.assertEqual(len(frame), len(seen))
+
 if __name__ == "__main__":
     unittest.main()
