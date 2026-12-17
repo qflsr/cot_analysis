@@ -394,6 +394,7 @@ class COTTests(unittest.TestCase):
                 pass
 
         with patch("derivatives.requests.get", side_effect=lambda url, **kw: Reply(url)), \
+                patch("derivatives.get_json", side_effect=DataError("451")), \
                 patch("derivatives._now", return_value=pd.Timestamp("2027-01-05")):
             events = binance_funding("BTCUSDT", pd.Timestamp("2026-12-03"), pd.Timestamp("2019-09-01"))
         self.assertEqual(len(events), 2)
@@ -436,6 +437,23 @@ class COTTests(unittest.TestCase):
         names = {trace.get("name") for trace in json.loads(app.get("plotly_chart")[0].proto.spec)["data"]}
         self.assertTrue({"CME basis (annualised)", "Funding (OI-weighted)", "3-month T-bill"} <= names)
         self.assertTrue(any("Binance 75%" in caption.value for caption in app.caption))
+
+    def test_binance_api_and_bybit_pages(self):
+        from derivatives import binance_api_funding, bybit_funding
+
+        start = pd.Timestamp("2024-03-01")
+        api = [{"fundingTime": _ms, "fundingRate": "0.0005"} for _ms in
+               (int(start.timestamp() * 1000) + i * 8 * 3_600_000 for i in range(3))]
+        with patch("derivatives.get_json", return_value=api):
+            events = binance_api_funding("BTCUSDT", None, start)
+        self.assertEqual(len(events), 3)
+        self.assertAlmostEqual(events["hourly"].iloc[0] * 24 * 365 * 100, 54.75)
+        page = {"result": {"list": [{"fundingRateTimestamp": str(t), "fundingRate": "0.0001"}
+                                    for t in (16_000_000_000 * 100, 16_000_000_000 * 100 - 28_800_000)]}}
+        with patch("derivatives.get_json", return_value=page):
+            events = bybit_funding("BTCUSDT", None, pd.Timestamp("2020-03-25"))
+        self.assertEqual(len(events), 2)
+        self.assertAlmostEqual(events["hourly"].iloc[0], 0.0001 / 8)
 
 if __name__ == "__main__":
     unittest.main()

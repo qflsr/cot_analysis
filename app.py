@@ -828,21 +828,23 @@ def main() -> None:
         if not daily.empty:
             share = {v: w / sum(weights.values()) for v, w in weights.items()} if weights else {}
             st.subheader("Funding by venue (% per year)",
-                         help="Venues differ: a large gap between them is itself a signal. Binance files are "
-                              "published the next day; OKX only keeps about three months.")
+                         help="Venues differ: a large gap between them is itself a signal. Annualised: a rate of "
+                              "0.01% every 8 hours is about 11% per year. OKX only keeps about three months.")
             venues = list(daily.columns)
             chosen_venues = st.pills("Venues", venues, selection_mode="multi", default=venues,
                                      key=f"funding_venues_{coin}", label_visibility="collapsed")
-            venue_colors = dict(zip(venues, [theme.ROSE, theme.TEAL, theme.VIOLET, theme.EMERALD]))
+            venue_colors = dict(zip(venues, [theme.ROSE, theme.TEAL, theme.VIOLET, theme.EMERALD, theme.BLUE]))
             fig = figure(height=360, percent=True)
             for venue in chosen_venues:
                 line(fig, smoothed(daily[venue]).loc[span], venue, venue_colors[venue], 1, width=2, suffix="%")
             zero_line(fig)
             show(fig, key="funding_venues")
             notes = [f"{venue} {share[venue]:.0%}" for venue in sorted(share, key=share.get, reverse=True)]
-            missing = [v for v in derivatives.VENUES if v not in daily.columns] + ["Bybit (blocks US servers)"]
+            missing = [v for v in derivatives.VENUES if v not in daily.columns]
             st.caption(("Weights (current open interest): " + ", ".join(notes) + ". " if notes else "")
-                       + "Not available here: " + ", ".join(missing) + ".")
+                       + (f"Not available from this server: {', '.join(missing)} (Bybit and the Binance API refuse "
+                          "US servers such as Streamlit Cloud; Binance then falls back to its daily files)."
+                          if missing else ""))
 
         if not premium.empty:
             st.subheader("CME curve today",

@@ -29,6 +29,7 @@ VENUES = {  # venue: (symbol per coin, first day of history to request)
     "OKX": ({"BTC": "BTC-USDT-SWAP", "ETH": "ETH-USDT-SWAP"}, None),
     "Deribit": ({"BTC": "BTC-PERPETUAL", "ETH": "ETH-PERPETUAL"}, pd.Timestamp("2019-05-01")),
     "Hyperliquid": ({"BTC": "BTC", "ETH": "ETH"}, pd.Timestamp("2023-05-12")),
+    "Bybit": ({"BTC": "BTCUSDT", "ETH": "ETHUSDT"}, pd.Timestamp("2020-03-25")),
 }
 
 
@@ -208,6 +209,54 @@ def _binance_file(url: str) -> pd.DataFrame | None:
 
 
 def binance_funding(symbol: str, since: pd.Timestamp | None, first: pd.Timestamp) -> pd.DataFrame:
+    """Binance API (up to date, refused from US servers), otherwise its public data files."""
+    try:
+        return binance_api_funding(symbol, since, first)
+    except DataError:
+        return binance_file_funding(symbol, since, first)
+
+
+def binance_api_funding(symbol: str, since: pd.Timestamp | None, first: pd.Timestamp) -> pd.DataFrame:
+    url = "https://fapi.binance.com/fapi/v1/fundingRate"
+    cursor, rows = _ms(first if since is None else since), []
+    for _ in range(100):
+        page = get_json(url, {"symbol": symbol, "startTime": cursor, "limit": 1000})
+        if not page:
+            break
+        rows += page
+        cursor = int(page[-1]["fundingTime"]) + 1
+        if len(page) < 1000:
+            break
+    if not rows:
+        raise DataError(f"Binance API: no funding data for {symbol}.")
+    times = pd.Series([int(r["fundingTime"]) for r in rows])
+    hours = times.diff().div(3.6e6).round().bfill().clip(lower=1).fillna(8)
+    return _events(times, [r["fundingRate"] for r in rows], hours)
+
+
+def bybit_funding(symbol: str, since: pd.Timestamp | None, first: pd.Timestamp) -> pd.DataFrame:
+    """Bybit pages backwards from the end time, 200 rates per call. Refused from US servers."""
+    url = "https://api.bybit.com/v5/market/funding/history"
+    stop, end, rows = _ms(first if since is None else since), _ms(_now()), []
+    for _ in range(100):
+        data = get_json(url, {"category": "linear", "symbol": symbol, "endTime": end, "limit": 200})
+        page = data.get("result", {}).get("list", [])
+        if not page:
+            break
+        rows += page
+        oldest = min(int(r["fundingRateTimestamp"]) for r in page)
+        if oldest <= stop or len(page) < 200:
+            break
+        end = oldest - 1
+    if not rows:
+        raise DataError(f"Bybit: no funding data for {symbol}.")
+    times = pd.Series(sorted(int(r["fundingRateTimestamp"]) for r in rows))
+    step = times.diff().median() / 3.6e6 if len(times) > 1 else 8
+    return _events([int(r["fundingRateTimestamp"]) for r in rows], [r["fundingRate"] for r in rows],
+                   [step] * len(rows))
+
+
+def binance_file_funding(symbol: str, since: pd.Timestamp | None, first: pd.Timestamp) -> pd.DataFrame:
     """Binance public data files: one per month, plus daily files for the current month when published."""
     base = "https://data.binance.vision/data/futures/um"
     start = (first if since is None else since).to_period("M")
@@ -287,7 +336,7 @@ def hyperliquid_funding(coin: str, since: pd.Timestamp | None, first: pd.Timesta
 
 
 FETCHERS = {"Binance": binance_funding, "OKX": okx_funding, "Deribit": deribit_funding,
-            "Hyperliquid": hyperliquid_funding}
+            "Hyperliquid": hyperliquid_funding, "Bybit": bybit_funding}
 
 
 def fetch_funding(venue: str, coin: str, since: pd.Timestamp | None) -> pd.DataFrame:
@@ -300,6 +349,12 @@ def open_interest(coin: str) -> dict[str, float]:
     symbols = {venue: VENUES[venue][0][coin] for venue in VENUES}
 
     def binance():
+        try:
+            data = get_json("https://fapi.binance.com/fapi/v1/openInterest", {"symbol": symbols["Binance"]})
+            price = get_json("https://fapi.binance.com/fapi/v1/premiumIndex", {"symbol": symbols["Binance"]})
+            return float(data["openInterest"]) * float(price["markPrice"])
+        except DataError:
+            pass
         for lag in (1, 2, 3):
             day = _now().normalize() - pd.Timedelta(days=lag)
             symbol = symbols["Binance"]
@@ -326,8 +381,13 @@ def open_interest(coin: str) -> dict[str, float]:
         context = contexts[names.index(symbols["Hyperliquid"])]
         return float(context["openInterest"]) * float(context["markPx"])
 
+    def bybit():
+        data = get_json("https://api.bybit.com/v5/market/tickers", {"category": "linear", "symbol": symbols["Bybit"]})
+        return float(data["result"]["list"][0]["openInterestValue"])
+
     result = {}
-    for venue, read in (("Binance", binance), ("OKX", okx), ("Deribit", deribit), ("Hyperliquid", hyperliquid)):
+    for venue, read in (("Binance", binance), ("OKX", okx), ("Deribit", deribit), ("Hyperliquid", hyperliquid),
+                        ("Bybit", bybit)):
         try:
             result[venue] = read()
         except (DataError, KeyError, IndexError, ValueError, TypeError, requests.RequestException):
