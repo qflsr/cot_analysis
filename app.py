@@ -751,7 +751,7 @@ def main() -> None:
                              "Details under Data checks.", exc)
             try:
                 rates, _ = price_cache("^IRX").read(derivatives.fetch_rates, force=force)
-                tbill = rates["close"]
+                tbill = derivatives.bond_equivalent(rates["close"])
             except DataError as exc:
                 LOGGER.warning("T-bill unavailable %s", exc)
                 tbill = pd.Series(dtype=float)
@@ -776,6 +776,10 @@ def main() -> None:
             st.info("Neither the CME basis nor any funding source is available right now. Try again later.")
             return
         weighted = derivatives.weighted_funding(daily, weights) if not daily.empty else pd.Series(dtype=float)
+        # The weighted average only where every available venue has data, so its mix of venues is constant.
+        common_start = max(daily[v].first_valid_index() for v in daily) if not daily.empty else None
+        weighted_recent = weighted.loc[common_start:] if common_start is not None else weighted
+        binance = daily["Binance"].dropna() if "Binance" in daily else pd.Series(dtype=float)
 
         newest = max(s.dropna().index[-1] for s in (basis.get("Premium (%)", pd.Series(dtype=float)), weighted)
                      if s.notna().any())
@@ -792,7 +796,7 @@ def main() -> None:
 
         annual = basis.get("Annualised basis (%)", pd.Series(dtype=float)).loc[:data_end]
         premium = basis.get("Premium (%)", pd.Series(dtype=float)).loc[:data_end]
-        funding7 = weighted.loc[:data_end].dropna().rolling("7D").mean()
+        funding7 = weighted_recent.loc[:data_end].dropna().rolling("7D").mean()
         bill = tbill.loc[:data_end].dropna()
         last_annual = annual.dropna()
         last_bill = bill.iloc[-1] if len(bill) else float("nan")
@@ -823,10 +827,12 @@ def main() -> None:
             items.append(("Funding, OI-weighted (7-day avg)", f"{funding7.iloc[-1]:.1f}%", float("nan"),
                           "Longs pay shorts" if funding7.iloc[-1] > 0 else "Shorts pay longs"))
         cards(items)
+        since = f" since {common_start:%d %b %Y}" if common_start is not None else ""
         st.caption("Card: today's curve interpolated at 30 days. Chart: CME front-month close (Yahoo Finance) vs "
                    "Coinbase spot at the 15:00 Chicago settlement hour, not annualised within "
-                   f"{derivatives.MIN_DAYS} days of expiry. Funding: perpetual swaps, "
-                   "annualised, weighted by each venue's current open interest.")
+                   f"{derivatives.MIN_DAYS} days of expiry. T-bill converted to a 365-day simple yield, like the "
+                   "basis. Funding, annualised: Binance over its whole history (the largest venue), and the "
+                   f"average of all venues weighted by current open interest{since}, when all of them have data.")
 
         st.subheader(f"Basis, funding and T-bill (% per year){price_comparison}",
                      help="A basis trade buys spot (or an ETF) and sells CME futures: it earns the basis. "
@@ -834,8 +840,11 @@ def main() -> None:
                           "leveraged longs pay on perpetual swaps.")
         fig = figure(percent=True)
         line(fig, smoothed(annual).loc[span], "CME basis (annualised)", theme.BLUE, 1, suffix="%")
-        if len(weighted):
-            line(fig, smoothed(weighted).loc[span], "Funding (OI-weighted)", theme.AMBER, 1, suffix="%")
+        if len(binance):
+            line(fig, smoothed(binance).loc[span], "Funding, Binance", theme.AMBER, 1, suffix="%")
+        if len(weighted_recent):
+            line(fig, smoothed(weighted_recent).loc[span], "Funding, all venues (OI-weighted)", theme.ROSE, 1,
+                 width=2, dash="dot", suffix="%")
         if len(bill):
             line(fig, bill.loc[span], "3-month T-bill", theme.TEAL, 2, dash="dash", width=2, suffix="%")
         zero_line(fig)

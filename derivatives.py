@@ -235,6 +235,15 @@ def curve(coin: str, spot_hourly: pd.Series, months: int = 6) -> pd.DataFrame:
     return curve_table(quotes, spot_hourly, _now())
 
 
+def bond_equivalent(discount_pct: pd.Series, days: int = 91) -> pd.Series:
+    """T-bill discount rate (360-day, quoted on face value, as ^IRX) to a simple 365-day yield.
+
+    Same convention as the annualised basis: yield = 365 x d / (360 - d x days).
+    """
+    d = discount_pct / 100
+    return 100 * 365 * d / (360 - d * days)
+
+
 def fetch_rates(since: pd.Timestamp | None) -> pd.DataFrame:
     """US 13-week T-bill yield (%), the cash return a basis trade has to beat."""
     from market_data import yahoo_daily

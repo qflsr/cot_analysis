@@ -436,7 +436,8 @@ class COTTests(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertIn("basis & funding", app.title[0].value)
         names = {trace.get("name") for trace in json.loads(app.get("plotly_chart")[0].proto.spec)["data"]}
-        self.assertTrue({"CME basis (annualised)", "Funding (OI-weighted)", "3-month T-bill"} <= names)
+        self.assertTrue({"CME basis (annualised)", "Funding, Binance", "Funding, all venues (OI-weighted)",
+                         "3-month T-bill"} <= names)
         self.assertTrue(any("Binance 75%" in caption.value for caption in app.caption))
         self.assertTrue(any("30-day constant maturity" in md.value for md in app.markdown))
 
@@ -498,6 +499,12 @@ class COTTests(unittest.TestCase):
         self.assertEqual(label, "F and G")
         self.assertEqual(constant_maturity(table.iloc[2:3]), (10.0, "G only"))
         self.assertIsNone(constant_maturity(pd.DataFrame()))
+
+    def test_tbill_discount_rate_becomes_simple_365_day_yield(self):
+        from derivatives import bond_equivalent
+
+        self.assertAlmostEqual(bond_equivalent(pd.Series([4.0])).iloc[0], 4.097, places=3)
+        self.assertEqual(bond_equivalent(pd.Series([0.0])).iloc[0], 0)
 
 if __name__ == "__main__":
     unittest.main()
