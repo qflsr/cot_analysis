@@ -796,21 +796,36 @@ def main() -> None:
         bill = tbill.loc[:data_end].dropna()
         last_annual = annual.dropna()
         last_bill = bill.iloc[-1] if len(bill) else float("nan")
+        curve_table = pd.DataFrame()
+        if not basis.empty:
+            loaded_curve, _ = snapshot_cache(f"curve:{coin}").read(
+                lambda: derivatives.curve(coin, spot["open"]), force=force)
+            curve_table = loaded_curve if isinstance(loaded_curve, pd.DataFrame) else pd.DataFrame()
+        fixed = derivatives.constant_maturity(curve_table)
         items = []
-        if len(last_annual):
+        headline = float("nan")
+        if fixed is not None:
+            headline = fixed[0]
+            items.append(("CME basis, 30-day constant maturity", f"{headline:.1f}%", float("nan"),
+                          f"Today, interpolated from {fixed[1]}"))
+        elif len(last_annual):
+            headline = last_annual.iloc[-1]
             row = basis.loc[last_annual.index[-1]]
-            items.append((f"CME basis, annualised ({last_annual.index[-1]:%d %b})", f"{last_annual.iloc[-1]:.1f}%",
+            items.append((f"CME basis, front month ({last_annual.index[-1]:%d %b})", f"{headline:.1f}%",
                           float("nan"), f"Premium {row['Premium (%)']:+.2f}% · {row['Days to expiry']:.0f} days "
                                         f"to {row['Expiry']:%d %b} expiry"))
-            spread = last_annual.iloc[-1] - last_bill
+        if pd.notna(headline):
+            spread = headline - last_bill
             items.append(("Basis minus 3-month T-bill", f"{spread:+.1f} pp", spread,
                           f"T-bill {last_bill:.2f}%" if pd.notna(last_bill) else ""))
         if len(funding7):
-            items.append(("Funding, OI-weighted (7-day avg)", f"{funding7.iloc[-1]:.1f}%", funding7.iloc[-1],
+            # Neutral colour: high funding means expensive leverage, not good news.
+            items.append(("Funding, OI-weighted (7-day avg)", f"{funding7.iloc[-1]:.1f}%", float("nan"),
                           "Longs pay shorts" if funding7.iloc[-1] > 0 else "Shorts pay longs"))
         cards(items)
-        st.caption("Basis: CME front-month close (Yahoo Finance) vs Coinbase spot at the 15:00 Chicago settlement "
-                   f"hour; not annualised within {derivatives.MIN_DAYS} days of expiry. Funding: perpetual swaps, "
+        st.caption("Card: today's curve interpolated at 30 days. Chart: CME front-month close (Yahoo Finance) vs "
+                   "Coinbase spot at the 15:00 Chicago settlement hour, not annualised within "
+                   f"{derivatives.MIN_DAYS} days of expiry. Funding: perpetual swaps, "
                    "annualised, weighted by each venue's current open interest.")
 
         st.subheader(f"Basis, funding and T-bill (% per year){price_comparison}",
@@ -836,7 +851,7 @@ def main() -> None:
             venues = list(daily.columns)
             chosen_venues = st.pills("Venues", venues, selection_mode="multi", default=venues,
                                      key=f"funding_venues_{coin}", label_visibility="collapsed")
-            venue_colors = dict(zip(venues, [theme.ROSE, theme.TEAL, theme.VIOLET, theme.EMERALD, theme.BLUE]))
+            venue_colors = derivatives.VENUE_COLORS
             fig = figure(height=360, percent=True)
             for venue in chosen_venues:
                 line(fig, smoothed(daily[venue]).loc[span], venue, venue_colors[venue], 1, width=2, suffix="%")
@@ -853,9 +868,8 @@ def main() -> None:
             st.subheader("CME curve today",
                          help="Each listed monthly contract against spot. Exact expiries, so this is the most "
                               "precise basis reading.")
-            table, _ = snapshot_cache(f"curve:{coin}").read(lambda: derivatives.curve(coin, spot["open"]),
-                                                            force=force)
-            if isinstance(table, pd.DataFrame) and not table.empty:
+            table = curve_table
+            if not table.empty:
                 st.table(table.style.format({"Expiry": "{:%d %b %Y}", "Days": "{:.0f}", "Price": "{:,.0f}",
                                              "Price date": "{:%d %b}", "Spot then": "{:,.0f}",
                                              "Premium (%)": "{:+.2f}%", "Annualised basis (%)": "{:.1f}%"},

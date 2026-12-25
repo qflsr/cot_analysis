@@ -420,7 +420,8 @@ class COTTests(unittest.TestCase):
             return funding
 
         curve = pd.DataFrame([{"Contract": "BTCF27", "Expiry": pd.Timestamp("2027-01-29"), "Days": 43.0,
-                               "Price": 101.0, "Premium (%)": 1.0, "Annualised basis (%)": 8.5}])
+                               "Price": 101.0, "Price date": pd.Timestamp("2026-12-16"), "Spot then": 100.0,
+                               "Premium (%)": 1.0, "Annualised basis (%)": 8.5, "Note": ""}])
         with (patch("market_data.FEATURED", (btc,)),
               patch("market_data.fetch_cot", return_value=cot),
               patch("market_data.fetch_crypto_history", return_value=prices),
@@ -437,6 +438,7 @@ class COTTests(unittest.TestCase):
         names = {trace.get("name") for trace in json.loads(app.get("plotly_chart")[0].proto.spec)["data"]}
         self.assertTrue({"CME basis (annualised)", "Funding (OI-weighted)", "3-month T-bill"} <= names)
         self.assertTrue(any("Binance 75%" in caption.value for caption in app.caption))
+        self.assertTrue(any("30-day constant maturity" in md.value for md in app.markdown))
 
     def test_binance_api_and_bybit_pages(self):
         from derivatives import binance_api_funding, bybit_funding
@@ -484,6 +486,18 @@ class COTTests(unittest.TestCase):
         self.assertTrue(pd.isna(table.loc[0, "Annualised basis (%)"]))
         self.assertAlmostEqual(table.loc[1, "Premium (%)"], 1.0)
         self.assertEqual(list(table["Note"]), ["", "stale price"])
+
+    def test_constant_maturity_interpolates_fresh_contracts(self):
+        from derivatives import constant_maturity
+
+        table = pd.DataFrame({"Contract": ["Z", "F", "G", "J"], "Days": [7.0, 20.0, 50.0, 120.0],
+                              "Annualised basis (%)": [float("nan"), 4.0, 10.0, 99.0],
+                              "Note": ["", "", "", "stale price"]})
+        value, label = constant_maturity(table)
+        self.assertAlmostEqual(value, 6.0)
+        self.assertEqual(label, "F and G")
+        self.assertEqual(constant_maturity(table.iloc[2:3]), (10.0, "G only"))
+        self.assertIsNone(constant_maturity(pd.DataFrame()))
 
 if __name__ == "__main__":
     unittest.main()

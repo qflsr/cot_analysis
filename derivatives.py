@@ -25,6 +25,8 @@ FUTURES = {"BTC": "BTC=F", "ETH": "ETH=F"}
 SPOT = {"BTC": "BTC-USD", "ETH": "ETH-USD"}
 CME_START = {"BTC": pd.Timestamp("2017-12-17"), "ETH": pd.Timestamp("2021-02-07")}
 MONTH_CODES = "FGHJKMNQUVXZ"
+VENUE_COLORS = {"Binance": "#e11d48", "OKX": "#0d9488", "Deribit": "#7c3aed", "Hyperliquid": "#059669",
+                "Bybit": "#2563eb"}
 VENUES = {  # venue: (symbol per coin, first day of history to request)
     "Binance": ({"BTC": "BTCUSDT", "ETH": "ETHUSDT"}, pd.Timestamp("2019-09-01")),
     "OKX": ({"BTC": "BTC-USDT-SWAP", "ETH": "ETH-USDT-SWAP"}, None),
@@ -187,6 +189,29 @@ def curve_table(quotes: list[tuple[str, pd.Timestamp, pd.Timestamp, float]], spo
                      "Annualised basis (%)": premium * 365 / days if days >= MIN_DAYS else float("nan"),
                      "Note": "stale price" if date < newest else ""})
     return pd.DataFrame(rows)
+
+
+def constant_maturity(table: pd.DataFrame, target: float = 30) -> tuple[float, str] | None:
+    """Annualised basis at a fixed horizon, interpolated between the contracts either side of it.
+
+    Uses only fresh prices at least MIN_DAYS from expiry. Beyond the listed range, the nearest contract is used.
+    """
+    if table is None or table.empty:
+        return None
+    usable = table.loc[(table["Note"] == "") & (table["Days"] >= MIN_DAYS)].dropna(
+        subset=["Annualised basis (%)"]).sort_values("Days")
+    if usable.empty:
+        return None
+    below, above = usable.loc[usable["Days"] <= target], usable.loc[usable["Days"] >= target]
+    if not below.empty and not above.empty:
+        a, b = below.iloc[-1], above.iloc[0]
+        if b["Days"] == a["Days"]:
+            return float(a["Annualised basis (%)"]), a["Contract"]
+        weight = (target - a["Days"]) / (b["Days"] - a["Days"])
+        value = a["Annualised basis (%)"] + weight * (b["Annualised basis (%)"] - a["Annualised basis (%)"])
+        return float(value), f"{a['Contract']} and {b['Contract']}"
+    nearest = (above if below.empty else below).iloc[0 if below.empty else -1]
+    return float(nearest["Annualised basis (%)"]), f"{nearest['Contract']} only"
 
 
 def curve(coin: str, spot_hourly: pd.Series, months: int = 6) -> pd.DataFrame:

@@ -177,11 +177,61 @@ def farside(coin: str) -> str:
     return f"{_span(etf.flows.index)}, {len(etf.flows.columns)} funds"
 
 
+def roll_check(root: str, continuous: str, months: int = 8) -> str:
+    """Which contract does the continuous series follow around each recent expiry?
+
+    Compares the continuous close with the expiring and the next monthly contract on the days around each
+    expiry: last day equal to the old contract, first day equal to the new one.
+    """
+    import yfinance as yf
+
+    from derivatives import cme_expiry, contract_symbol
+
+    def closes(symbol: str) -> pd.Series:
+        history = yf.Ticker(symbol).history(period="2y", auto_adjust=False, timeout=20)
+        if history.empty:
+            return pd.Series(dtype=float)
+        series = history["Close"].dropna()
+        series.index = pd.DatetimeIndex(series.index).tz_localize(None).normalize()
+        return series
+
+    cont = closes(continuous)
+    today = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
+    found, missing = [], []
+    for back in range(months, 0, -1):
+        period = today.to_period("M") - back
+        expiry = cme_expiry(period.year, period.month)
+        following = period + 1
+        old_symbol = contract_symbol(root, expiry)
+        new_symbol = contract_symbol(root, cme_expiry(following.year, following.month))
+        old, new = closes(old_symbol), closes(new_symbol)
+        if old.empty:
+            missing.append(old_symbol.removesuffix(".CME"))
+            continue
+        days = cont.loc[expiry - pd.Timedelta(days=10):expiry + pd.Timedelta(days=5)]
+
+        def matches(day, series):
+            return day in series.index and abs(days[day] / series[day] - 1) < 1e-4
+
+        last_old = next((d for d in reversed(days.index) if matches(d, old)), None)
+        first_new = next((d for d in days.index if (last_old is None or d > last_old) and matches(d, new)), None)
+        label = f"{old_symbol.removesuffix('.CME')} (expiry {expiry:%d %b %y})"
+        if last_old is None or first_new is None:
+            found.append(f"{label}: no clear match")
+        else:
+            found.append(f"{label}: old until {last_old:%d %b}, new from {first_new:%d %b}")
+    if not found:
+        raise RuntimeError(f"expired contracts not on Yahoo: {', '.join(missing)}")
+    return " | ".join(found) + (f" · not on Yahoo: {', '.join(missing)}" if missing else "")
+
+
 CHECKS = [
     ("CME basis", "Yahoo BTC=F (continuous)", lambda: yahoo_continuous("BTC=F")),
     ("CME basis", "Yahoo ETH=F (continuous)", lambda: yahoo_continuous("ETH=F")),
     ("CME basis", "Yahoo BTC monthly contracts", lambda: yahoo_contracts("BTC")),
     ("CME basis", "Yahoo ETH monthly contracts", lambda: yahoo_contracts("ETH")),
+    ("CME roll", "BTC=F roll vs monthly contracts", lambda: roll_check("BTC", "BTC=F")),
+    ("CME roll", "ETH=F roll vs monthly contracts", lambda: roll_check("ETH", "ETH=F")),
     ("Spot", "Coinbase hourly BTC-USD", lambda: coinbase_hourly("BTC-USD")),
     ("Funding", "Binance files BTCUSDT", lambda: binance_files("BTCUSDT")),
     ("Funding", "Binance files ETHUSDT", lambda: binance_files("ETHUSDT")),
