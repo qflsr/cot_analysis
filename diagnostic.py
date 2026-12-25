@@ -225,15 +225,73 @@ def roll_check(root: str, continuous: str, months: int = 8) -> str:
     return " | ".join(found) + (f" · not on Yahoo: {', '.join(missing)}" if missing else "")
 
 
+def binance_estimate_check(symbol: str) -> str:
+    """Binance funding rebuilt from the 1-minute premium index vs the official rates, over the last full month."""
+    import numpy as np
+
+    from derivatives import _binance_file, binance_estimated_funding
+
+    month = pd.Timestamp.now(tz="UTC").tz_localize(None).to_period("M") - 1
+    official = _binance_file(f"https://data.binance.vision/data/futures/um/monthly/fundingRate/{symbol}/"
+                             f"{symbol}-fundingRate-{month}.zip")
+    if official is None or official.empty:
+        raise RuntimeError(f"no official file for {month}")
+    time_col = next(c for c in official if "time" in c.lower())
+    rate_col = next(c for c in official if "rate" in c.lower())
+    times = pd.DatetimeIndex(pd.to_datetime(official[time_col], unit="ms")).round("min")
+    actual = pd.Series(official[rate_col].astype(float).to_numpy(), index=times)
+    hours = float(official["funding_interval_hours"].iloc[0]) if "funding_interval_hours" in official else 8.0
+    estimate = binance_estimated_funding(symbol, times, hours=hours)
+    pair = pd.concat([actual.rename("actual"), estimate.rename("estimate")], axis=1).dropna()
+    if pair.empty:
+        raise RuntimeError("no overlapping intervals")
+    gap = (pair["estimate"] - pair["actual"]) * 100  # percentage points per interval
+    per_year = 24 * 365 / hours
+    exact = (gap.abs() < 0.00005).mean()
+    return (f"{month}: {len(pair)} intervals · mean gap {gap.mean():+.5f} pp per {hours:.0f} h "
+            f"(= {gap.mean() * per_year:+.2f} pp per year) · mean |gap| {gap.abs().mean():.5f} pp "
+            f"(= {gap.abs().mean() * per_year:.2f} pp per year) · max |gap| {gap.abs().max():.5f} pp · "
+            f"within 0.00005 pp: {exact:.0%} · correlation {np.corrcoef(pair['actual'], pair['estimate'])[0, 1]:.3f}")
+
+
+def yahoo_close_check(symbol: str = "BTC=F") -> str:
+    """Is Yahoo's daily close the 15:00 Chicago settlement, or the last trade before the 16:00 close?"""
+    import yfinance as yf
+
+    ticker = yf.Ticker(symbol)
+    daily = ticker.history(period="10d", auto_adjust=False, timeout=20)["Close"].dropna()
+    minutes = ticker.history(period="7d", interval="1m", auto_adjust=False, timeout=20)["Close"].dropna()
+    if daily.empty or minutes.empty:
+        raise RuntimeError("no data")
+    minutes.index = pd.DatetimeIndex(minutes.index).tz_convert("America/Chicago")
+    rows = []
+    for stamp, close in daily.items():
+        day = pd.Timestamp(stamp).tz_localize(None).normalize()
+        before_15 = minutes.loc[(minutes.index.tz_localize(None) < day + pd.Timedelta(hours=15))
+                                & (minutes.index.tz_localize(None) >= day + pd.Timedelta(hours=14))]
+        before_16 = minutes.loc[(minutes.index.tz_localize(None) < day + pd.Timedelta(hours=16))
+                                & (minutes.index.tz_localize(None) >= day + pd.Timedelta(hours=15))]
+        if before_15.empty or before_16.empty:
+            continue
+        rows.append(f"{day:%d %b}: close {close:,.0f} · last trade before 15:00 {before_15.iloc[-1]:,.0f} · "
+                    f"before 16:00 {before_16.iloc[-1]:,.0f}")
+    if not rows:
+        raise RuntimeError("no day with minute data")
+    return " | ".join(rows[-5:])
+
+
 CHECKS = [
     ("CME basis", "Yahoo BTC=F (continuous)", lambda: yahoo_continuous("BTC=F")),
     ("CME basis", "Yahoo ETH=F (continuous)", lambda: yahoo_continuous("ETH=F")),
     ("CME basis", "Yahoo BTC monthly contracts", lambda: yahoo_contracts("BTC")),
     ("CME basis", "Yahoo ETH monthly contracts", lambda: yahoo_contracts("ETH")),
+    ("CME close", "Yahoo daily close vs minute prices (BTC=F)", lambda: yahoo_close_check("BTC=F")),
     ("CME roll", "BTC=F roll vs monthly contracts", lambda: roll_check("BTC", "BTC=F")),
     ("CME roll", "ETH=F roll vs monthly contracts", lambda: roll_check("ETH", "ETH=F")),
     ("Spot", "Coinbase hourly BTC-USD", lambda: coinbase_hourly("BTC-USD")),
     ("Funding", "Binance files BTCUSDT", lambda: binance_files("BTCUSDT")),
+    ("Funding", "Binance estimate vs official, BTCUSDT", lambda: binance_estimate_check("BTCUSDT")),
+    ("Funding", "Binance estimate vs official, ETHUSDT", lambda: binance_estimate_check("ETHUSDT")),
     ("Funding", "Binance files ETHUSDT", lambda: binance_files("ETHUSDT")),
     ("Funding", "Binance API (expected blocked in US)", lambda: binance_api("BTCUSDT")),
     ("Open interest", "Binance files metrics BTCUSDT", lambda: binance_metrics("BTCUSDT")),

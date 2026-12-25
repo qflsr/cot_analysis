@@ -506,5 +506,32 @@ class COTTests(unittest.TestCase):
         self.assertAlmostEqual(bond_equivalent(pd.Series([4.0])).iloc[0], 4.097, places=3)
         self.assertEqual(bond_equivalent(pd.Series([0.0])).iloc[0], 0)
 
+    def test_binance_estimate_follows_the_published_formula(self):
+        from derivatives import binance_estimated_funding
+
+        minutes = pd.date_range("2026-11-30", "2026-12-02", freq="min", inclusive="left")
+        flat = pd.Series(0.0002, index=minutes)
+
+        def day_file(symbol, day):
+            return flat.loc[flat.index.normalize() == day]
+
+        with patch("derivatives._premium_minutes", side_effect=day_file):
+            times = pd.DatetimeIndex(["2026-12-01 08:00", "2026-12-01 16:00"])
+            rates = binance_estimated_funding("BTCUSDT", times)
+            # premium 0.02% above the 0.01% interest: clamp(0.01% - 0.02%) = -0.01% -> funding 0.01%
+            self.assertTrue(all(abs(r - 0.0001) < 1e-12 for r in rates))
+            high = flat * 10  # premium 0.2%: clamp at -0.05% -> 0.15%
+            with patch("derivatives._premium_minutes",
+                       side_effect=lambda symbol, day: high.loc[high.index.normalize() == day]):
+                self.assertAlmostEqual(binance_estimated_funding("BTCUSDT", times[:1]).iloc[0], 0.0015)
+
+    def test_curve_uses_finished_sessions_only(self):
+        from derivatives import last_completed_session
+
+        # 21:00 UTC = 15:00 Chicago (winter): session not finished, use the day before.
+        self.assertEqual(last_completed_session(pd.Timestamp("2026-12-17 21:00")), pd.Timestamp("2026-12-16"))
+        # 22:30 UTC = 16:30 Chicago: today's session is finished.
+        self.assertEqual(last_completed_session(pd.Timestamp("2026-12-17 22:30")), pd.Timestamp("2026-12-17"))
+
 if __name__ == "__main__":
     unittest.main()

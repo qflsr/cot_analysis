@@ -159,7 +159,7 @@ def fetch_spot_hourly(coin: str, since: pd.Timestamp | None, start: pd.Timestamp
         a, b = window
         return get_json(url, {"granularity": 3600, "start": f"{a:%Y-%m-%dT%H:%M:%SZ}", "end": f"{b:%Y-%m-%dT%H:%M:%SZ}"})
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    with ThreadPoolExecutor(max_workers=4) as pool:
         rows = [row for result in pool.map(page, chunks) for row in result]
     if not rows:
         raise DataError(f"Coinbase returned no hourly prices for {SPOT[coin]}.")
@@ -172,9 +172,9 @@ def curve_table(quotes: list[tuple[str, pd.Timestamp, pd.Timestamp, float]], spo
                 now: pd.Timestamp) -> pd.DataFrame:
     """quotes: (contract, expiry, trade date of the last price, last price).
 
-    Each contract is compared with spot at the time of its own price: the settlement hour of its last trade
-    date (or now, for a session still open). Deferred months trade rarely, so their last price can be days
-    old; those rows are flagged.
+    Only finished sessions are used (option a): each contract's daily close is compared with spot at the
+    settlement hour of the same day. Deferred months trade rarely, so their last close can be days old; those
+    rows are flagged.
     """
     spot = spot_hourly.dropna().sort_index()
     newest = max((q[2] for q in quotes), default=None)
@@ -220,6 +220,7 @@ def curve(coin: str, spot_hourly: pd.Series, months: int = 6) -> pd.DataFrame:
 
     today = _now().normalize()
     calendar = [e for e in expiries(today, today + pd.DateOffset(months=months)) if e >= today][:months]
+    last_session = last_completed_session(_now())
     quotes = []
     for expiry in calendar:
         symbol = contract_symbol(coin, expiry)
@@ -228,11 +229,19 @@ def curve(coin: str, spot_hourly: pd.Series, months: int = 6) -> pd.DataFrame:
         except Exception:
             continue
         history = history.dropna(subset=["Close"])
+        history.index = pd.DatetimeIndex(history.index).tz_localize(None).normalize()
+        history = history.loc[history.index <= last_session]
         if history.empty:
             continue
-        date = pd.Timestamp(history.index[-1]).tz_localize(None).normalize()
-        quotes.append((symbol.removesuffix(".CME"), expiry, date, float(history["Close"].iloc[-1])))
+        quotes.append((symbol.removesuffix(".CME"), expiry, history.index[-1], float(history["Close"].iloc[-1])))
     return curve_table(quotes, spot_hourly, _now())
+
+
+def last_completed_session(now: pd.Timestamp) -> pd.Timestamp:
+    """Trade date of the last finished CME session (it closes at 16:00 Chicago): today after 16:15, else before."""
+    local = now.tz_localize("UTC").tz_convert("America/Chicago")
+    date = local.normalize().tz_localize(None)
+    return date if local.hour * 60 + local.minute >= 16 * 60 + 15 else date - pd.Timedelta(days=1)
 
 
 def bond_equivalent(discount_pct: pd.Series, days: int = 91) -> pd.Series:
@@ -327,14 +336,11 @@ def bybit_funding(symbol: str, since: pd.Timestamp | None, first: pd.Timestamp) 
 
 
 def binance_file_funding(symbol: str, since: pd.Timestamp | None, first: pd.Timestamp) -> pd.DataFrame:
-    """Binance public data files: one per month, plus daily files for the current month when published."""
+    """Binance public data files: one per month, published after the month ends (there are no daily files)."""
     base = "https://data.binance.vision/data/futures/um"
     start = (first if since is None else since).to_period("M")
-    this_month = _now().to_period("M")
     urls = [f"{base}/monthly/fundingRate/{symbol}/{symbol}-fundingRate-{p}.zip"
-            for p in pd.period_range(start, this_month - 1, freq="M")]
-    urls += [f"{base}/daily/fundingRate/{symbol}/{symbol}-fundingRate-{d:%Y-%m-%d}.zip"
-             for d in pd.date_range(this_month.start_time, _now().normalize() - pd.Timedelta(days=1))]
+            for p in pd.period_range(start, _now().to_period("M") - 1, freq="M")]
     with ThreadPoolExecutor(max_workers=6) as pool:
         frames = [f for f in pool.map(_binance_file, urls) if f is not None and not f.empty]
     if not frames:
@@ -344,6 +350,56 @@ def binance_file_funding(symbol: str, since: pd.Timestamp | None, first: pd.Time
     rate = next(c for c in data if "rate" in c.lower())
     hours = data["funding_interval_hours"] if "funding_interval_hours" in data else pd.Series(8, index=data.index)
     return _events(data[time], data[rate], hours)
+
+
+def _premium_minutes(symbol: str, day: pd.Timestamp) -> pd.Series | None:
+    """Binance premium index, 1-minute klines for one UTC day: close of each minute, indexed by minute start."""
+    url = (f"https://data.binance.vision/data/futures/um/daily/premiumIndexKlines/{symbol}/1m/"
+           f"{symbol}-1m-{day:%Y-%m-%d}.zip")
+    response = requests.get(url, headers=HEADERS, timeout=(10, 30))
+    if response.status_code == 404:
+        return None
+    try:
+        response.raise_for_status()
+        archive = zipfile.ZipFile(io.BytesIO(response.content))
+        frame = pd.read_csv(archive.open(archive.namelist()[0]), header=None)
+    except (requests.RequestException, zipfile.BadZipFile, ValueError) as exc:
+        raise DataError(f"data.binance.vision: {exc}") from exc
+    frame = frame.loc[pd.to_numeric(frame[0], errors="coerce").notna()]  # drop a header row if present
+    times = pd.to_numeric(frame[0]).astype("int64")
+    unit = "us" if times.iloc[0] > 1e14 else "ms"
+    return pd.Series(pd.to_numeric(frame[4]).to_numpy(),
+                     index=pd.DatetimeIndex(pd.to_datetime(times, unit=unit), name="time")).sort_index()
+
+
+def binance_estimated_funding(symbol: str, times: pd.DatetimeIndex, hours: float = 8,
+                              interest: float = 0.0001, clamp: float = 0.0005) -> pd.Series:
+    """Funding rate per interval rebuilt with Binance's formula from its published premium index.
+
+    F = [P + clamp(I - P, -0.05%, +0.05%)] / (8 / N), P = time-weighted average premium index over the interval
+    (weights 1, 2, ..., n). Binance samples the premium index every 5 seconds; the public files only have one
+    value per minute (its close), so this is an estimate. Caps are not applied (they bind only in extremes).
+    """
+    if len(times) == 0:
+        return pd.Series(dtype=float)
+    span = pd.Timedelta(hours=hours)
+    days = pd.date_range((times.min() - span).normalize(), times.max().normalize())
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        parts = [p for p in pool.map(lambda d: _premium_minutes(symbol, d), days) if p is not None]
+    if not parts:
+        raise DataError(f"Binance premium index files: none for {symbol}.")
+    minutes = pd.concat(parts)
+    minutes = minutes.loc[~minutes.index.duplicated()].sort_index()
+    expected = int(span / pd.Timedelta(minutes=1))
+    rates = {}
+    for time in times:
+        window = minutes.loc[(minutes.index >= time - span) & (minutes.index < time)]
+        if len(window) < 0.99 * expected:  # incomplete day file: no estimate rather than a partial one
+            continue
+        weights = pd.Series(range(1, len(window) + 1), index=window.index, dtype=float)
+        premium = float((window * weights).sum() / weights.sum())
+        rates[time] = (premium + min(max(interest - premium, -clamp), clamp)) / (8 / hours)
+    return pd.Series(rates, dtype=float)
 
 
 def okx_funding(inst: str, since: pd.Timestamp | None, first: pd.Timestamp | None) -> pd.DataFrame:

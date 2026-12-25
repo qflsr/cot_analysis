@@ -810,8 +810,9 @@ def main() -> None:
         headline = float("nan")
         if fixed is not None:
             headline = fixed[0]
-            items.append(("CME basis, 30-day constant maturity", f"{headline:.1f}%", float("nan"),
-                          f"Today, interpolated from {fixed[1]}"))
+            settled = curve_table["Price date"].max()
+            items.append((f"CME basis, 30-day constant maturity ({settled:%d %b})", f"{headline:.1f}%", float("nan"),
+                          f"Interpolated from {fixed[1]} closes"))
         elif len(last_annual):
             headline = last_annual.iloc[-1]
             row = basis.loc[last_annual.index[-1]]
@@ -874,7 +875,7 @@ def main() -> None:
                           if missing else ""))
 
         if not premium.empty:
-            st.subheader("CME curve today",
+            st.subheader("CME curve, last settlement",
                          help="Each listed monthly contract against spot. Exact expiries, so this is the most "
                               "precise basis reading.")
             table = curve_table
@@ -883,8 +884,9 @@ def main() -> None:
                                              "Price date": "{:%d %b}", "Spot then": "{:,.0f}",
                                              "Premium (%)": "{:+.2f}%", "Annualised basis (%)": "{:.1f}%"},
                                             na_rep="—").hide(axis="index"))
-                st.caption("Each contract is compared with spot at the time of its own last price. Far months "
-                           "trade rarely: a 'stale price' can be days old and less reliable. Not annualised within "
+                st.caption("Finished sessions only: each contract's daily close is compared with spot at the "
+                           "15:00 Chicago settlement hour of the same day. Far months trade rarely: a 'stale price' "
+                           "is an older close. Not annualised within "
                            f"{derivatives.MIN_DAYS} days of expiry.")
             else:
                 st.caption("Monthly contracts unavailable right now.")
