@@ -266,6 +266,18 @@ def yahoo_close_check(symbol: str = "BTC=F") -> str:
     return " | ".join(rows[-5:])
 
 
+def treasury_bills() -> str:
+    """US Treasury daily bill rates: coupon equivalent (365-day yield) for 4, 6 and 8-week bills."""
+    year = pd.Timestamp.now(tz="UTC").year
+    url = (f"https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/"
+           f"{year}/all?type=daily_treasury_bill_rates&field_tdr_date_value={year}&page&_format=csv")
+    frame = pd.read_csv(io.StringIO(_get(url).text))
+    dates = pd.to_datetime(frame["Date"], format="%m/%d/%Y")
+    columns = [c for c in frame if "COUPON EQUIVALENT" in c.upper() and c.split()[0] in ("4", "6", "8")]
+    last = frame.loc[dates.idxmax(), columns]
+    return f"{_span(dates)} · last: " + ", ".join(f"{c.split()[0]} weeks {v}%" for c, v in last.items())
+
+
 CHECKS = [
     ("CME basis", "Yahoo BTC=F (continuous)", lambda: yahoo_continuous("BTC=F")),
     ("CME basis", "Yahoo ETH=F (continuous)", lambda: yahoo_continuous("ETH=F")),
@@ -275,6 +287,7 @@ CHECKS = [
     ("CME roll", "BTC=F roll vs monthly contracts", lambda: roll_check("BTC", "BTC=F")),
     ("CME roll", "ETH=F roll vs monthly contracts", lambda: roll_check("ETH", "ETH=F")),
     ("Spot", "Coinbase hourly BTC-USD", lambda: coinbase_hourly("BTC-USD")),
+    ("Rates", "US Treasury bill rates (4, 6, 8 weeks)", treasury_bills),
     ("Funding", "Binance files BTCUSDT", lambda: binance_files("BTCUSDT")),
     ("Funding", "Binance estimate vs official, BTCUSDT", lambda: binance_estimate_check("BTCUSDT")),
     ("Funding", "Binance estimate vs official, ETHUSDT", lambda: binance_estimate_check("ETHUSDT")),
