@@ -25,7 +25,7 @@ FUTURES = {"BTC": "BTC=F", "ETH": "ETH=F"}
 SPOT = {"BTC": "BTC-USD", "ETH": "ETH-USD"}
 CME_START = {"BTC": pd.Timestamp("2017-12-17"), "ETH": pd.Timestamp("2021-02-07")}
 MONTH_CODES = "FGHJKMNQUVXZ"
-VENUE_COLORS = {"Binance": "#e11d48", "OKX": "#0d9488", "Hyperliquid": "#059669", "Bybit": "#2563eb"}
+VENUE_COLORS = {"Binance": "#e11d48", "OKX": "#0d9488", "Hyperliquid": "#7c3aed", "Bybit": "#2563eb"}
 VENUES = {  # venue: (symbol per coin, first day of history to request)
     "Binance": ({"BTC": "BTCUSDT", "ETH": "ETHUSDT"}, pd.Timestamp("2019-09-01")),
     "OKX": ({"BTC": "BTC-USDT-SWAP", "ETH": "ETH-USDT-SWAP"}, None),

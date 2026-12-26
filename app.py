@@ -854,10 +854,6 @@ def main() -> None:
                 line(fig, smoothed(daily[venue]).loc[span], venue, venue_colors[venue], 1, width=2, suffix="%")
             zero_line(fig)
             show(fig, key="funding_venues")
-            missing = [v for v in derivatives.VENUES if v not in daily.columns]
-            if missing:
-                st.caption(f"Not available from this server: {', '.join(missing)}. Bybit and the Binance API refuse "
-                           "US servers such as Streamlit Cloud; Binance then uses its monthly public files.")
 
         if not premium.empty:
             st.subheader("CME curve, last settlement",
@@ -878,8 +874,9 @@ def main() -> None:
 
         if not annual.dropna().empty:
             st.subheader("Basis vs. CME positioning",
-                         help="Basis at the CME settlement of each report date, the same day as the positions "
-                              "(empty when that day is within the last days before expiry). Leveraged funds' "
+                         help="Line: daily basis at the CME settlement. Dots: the basis on each report date, the "
+                              "same day as the positions; the correlation uses these. Gaps: days within 10 days of "
+                              "expiry, not annualised. Leveraged funds' "
                               "shorts tend to rise with the basis when the basis trade is popular.")
             left, right = st.columns([3, 2])
             with left:
@@ -889,16 +886,23 @@ def main() -> None:
                 with_etf = st.toggle("Add weekly ETF flows", key="basis_etf")
             # Basis at the settlement of each report date (positions are as of that day's close), not an average.
             weekly_basis = annual.reindex(hist.index)
+
+            def basis_traces(fig: go.Figure, daily_basis: pd.Series, report_basis: pd.Series) -> None:
+                """Daily basis as a line for readability; report-date values, used for the correlation, as dots."""
+                fig.add_trace(go.Scatter(x=daily_basis.index, y=daily_basis, name="CME basis (daily)",
+                                         mode="lines", line=dict(color=theme.PRICE, width=1.4),
+                                         hovertemplate="%{y:.1f}%<extra></extra>"), secondary_y=True)
+                fig.add_trace(go.Scatter(x=report_basis.index, y=report_basis, name="CME basis on report dates",
+                                         mode="markers", marker=dict(color=theme.PRICE, size=6),
+                                         hoverinfo="skip"), secondary_y=True)
+
             fig = figure()
             nets = {}
             for actor in chosen:
                 nets[actor] = groups[actor]["Net / OI"] if percent else groups[actor]["Net"] * factor
                 line(fig, nets[actor].loc[window], actor, colors[actor], 1 if percent else amount_digits,
                      suffix="%" if percent else "")
-            fig.add_trace(go.Scatter(x=weekly_basis.loc[window].index, y=weekly_basis.loc[window],
-                                     name="CME basis (annualised)", mode="lines",
-                                     line=dict(color=theme.PRICE, width=2, dash="dot"),
-                                     hovertemplate="%{y:.1f}%<extra></extra>"), secondary_y=True)
+            basis_traces(fig, annual.loc[window], weekly_basis.loc[window])
             fig.update_yaxes(visible=True, side="right", showgrid=False, tickfont_color=theme.PRICE, nticks=6,
                              ticksuffix="%", title_text="Basis, % per year", title_font_color=theme.PRICE,
                              secondary_y=True)
@@ -919,10 +923,7 @@ def main() -> None:
                     fig.add_trace(go.Bar(x=flows.index, y=flows, name="ETF net flow, week", opacity=0.6,
                                          marker_color=[theme.UP if v >= 0 else theme.DOWN for v in flows.fillna(0)],
                                          hovertemplate="%{y:+,.0f} US$ m<extra></extra>"), secondary_y=False)
-                    fig.add_trace(go.Scatter(x=weekly_basis.loc[window].index, y=weekly_basis.loc[window],
-                                             name="CME basis (annualised)", mode="lines",
-                                             line=dict(color=theme.PRICE, width=2, dash="dot"),
-                                             hovertemplate="%{y:.1f}%<extra></extra>"), secondary_y=True)
+                    basis_traces(fig, annual.loc[window], weekly_basis.loc[window])
                     fig.update_yaxes(visible=True, side="right", showgrid=False, ticksuffix="%",
                                      tickfont_color=theme.PRICE, secondary_y=True)
                     zero_line(fig)
