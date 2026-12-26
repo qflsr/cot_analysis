@@ -364,14 +364,11 @@ class COTTests(unittest.TestCase):
         self.assertTrue(22.7 < winter["Days to expiry"] < 22.9)
         self.assertTrue(pd.isna(frame.loc["2026-12-21", "Annualised basis (%)"]))
 
-    def test_funding_is_annualised_per_day_and_weighted_by_open_interest(self):
-        from derivatives import _events, daily_funding, weighted_funding
+    def test_funding_is_annualised_per_day(self):
+        from derivatives import _events, daily_funding
 
         events = _events([0, 8 * 3_600_000, 16 * 3_600_000], ["0.0001", "0.0001", "0.0001"], [8, 8, 8])
         self.assertAlmostEqual(daily_funding(events).iloc[0], 100 * 0.0001 * 3 * 365)
-        daily = pd.DataFrame({"A": [10.0, 10.0], "B": [20.0, float("nan")]})
-        weighted = weighted_funding(daily, {"A": 1.0, "B": 3.0})
-        self.assertEqual(list(weighted), [17.5, 10.0])
 
     def test_binance_files_are_read_and_missing_days_skipped(self):
         import io as bytes_io
@@ -429,17 +426,16 @@ class COTTests(unittest.TestCase):
               patch("derivatives.fetch_spot_hourly", return_value=spot),
               patch("derivatives.fetch_rates", return_value=rates),
               patch("derivatives.fetch_funding", side_effect=fetch_funding),
-              patch("derivatives.open_interest", return_value={"Binance": 3.0, "Deribit": 1.0}),
               patch("derivatives.curve", return_value=curve)):
             app = AppTest.from_file("app.py", default_timeout=60).run()
             app.segmented_control(key="view").set_value("Basis & funding").run()
         self.assertFalse(app.exception)
         self.assertIn("basis & funding", app.title[0].value)
         names = {trace.get("name") for trace in json.loads(app.get("plotly_chart")[0].proto.spec)["data"]}
-        self.assertTrue({"CME basis (annualised)", "Funding, Binance", "Funding, all venues (OI-weighted)",
-                         "3-month T-bill"} <= names)
-        self.assertTrue(any("Binance 75%" in caption.value for caption in app.caption))
-        self.assertTrue(any("30-day constant maturity" in md.value for md in app.markdown))
+        self.assertTrue({"CME basis (annualised)", "Funding, Binance", "3-month T-bill"} <= names)
+        self.assertFalse(any("all venues" in str(n) for n in names))
+        self.assertTrue(any("CME basis, front month" in md.value for md in app.markdown))
+        self.assertTrue(any("Funding, Binance (7-day avg" in md.value for md in app.markdown))
 
     def test_binance_api_and_bybit_pages(self):
         from derivatives import binance_api_funding, bybit_funding
@@ -487,18 +483,6 @@ class COTTests(unittest.TestCase):
         self.assertTrue(pd.isna(table.loc[0, "Annualised basis (%)"]))
         self.assertAlmostEqual(table.loc[1, "Premium (%)"], 1.0)
         self.assertEqual(list(table["Note"]), ["", "stale price"])
-
-    def test_constant_maturity_interpolates_fresh_contracts(self):
-        from derivatives import constant_maturity
-
-        table = pd.DataFrame({"Contract": ["Z", "F", "G", "J"], "Days": [7.0, 20.0, 50.0, 120.0],
-                              "Annualised basis (%)": [float("nan"), 4.0, 10.0, 99.0],
-                              "Note": ["", "", "", "stale price"]})
-        value, label = constant_maturity(table)
-        self.assertAlmostEqual(value, 6.0)
-        self.assertEqual(label, "F and G")
-        self.assertEqual(constant_maturity(table.iloc[2:3]), (10.0, "G only"))
-        self.assertIsNone(constant_maturity(pd.DataFrame()))
 
     def test_tbill_discount_rate_becomes_simple_365_day_yield(self):
         from derivatives import bond_equivalent

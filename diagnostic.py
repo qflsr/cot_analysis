@@ -124,20 +124,6 @@ def binance_metrics(symbol: str) -> str:
     return f"{day:%Y-%m-%d}: {len(frame)} rows" + (f", OI {frame[oi].iloc[-1] / 1e9:,.1f} bn USD" if oi else "")
 
 
-def deribit(instrument: str) -> str:
-    url = "https://www.deribit.com/api/v2/public/get_funding_rate_history"
-    now = pd.Timestamp.now(tz="UTC")
-    recent = _get(url, params={"instrument_name": instrument, "start_timestamp": _ms(now - pd.Timedelta(days=2)),
-                               "end_timestamp": _ms(now)}).json()["result"]
-    old_start = pd.Timestamp("2019-10-01", tz="UTC")
-    old = _get(url, params={"instrument_name": instrument, "start_timestamp": _ms(old_start),
-                            "end_timestamp": _ms(old_start + pd.Timedelta(days=1))}).json()["result"]
-    summary = _get("https://www.deribit.com/api/v2/public/get_book_summary_by_instrument",
-                   params={"instrument_name": instrument}).json()["result"][0]
-    return (f"recent: {_span(pd.to_datetime([r['timestamp'] for r in recent], unit='ms'))} · "
-            f"Oct 2019 sample: {len(old)} rows · OI {summary.get('open_interest', 0) / 1e6:,.2f} m USD")
-
-
 def kraken(symbol: str) -> str:
     rows = _get("https://futures.kraken.com/derivatives/api/v3/historicalfundingrates",
                 params={"symbol": symbol}).json().get("rates", [])
@@ -295,7 +281,6 @@ CHECKS = [
     ("Funding", "Binance files ETHUSDT", lambda: binance_files("ETHUSDT")),
     ("Funding", "Binance API (expected blocked in US)", lambda: binance_api("BTCUSDT")),
     ("Open interest", "Binance files metrics BTCUSDT", lambda: binance_metrics("BTCUSDT")),
-    ("Funding", "Deribit BTC-PERPETUAL", lambda: deribit("BTC-PERPETUAL")),
     ("Funding", "Kraken PF_XBTUSD", lambda: kraken("PF_XBTUSD")),
     ("Funding", "OKX BTC-USDT-SWAP", lambda: okx("BTC-USDT-SWAP")),
     ("Funding", "Bybit BTCUSDT (expected blocked in US)", lambda: bybit("BTCUSDT")),

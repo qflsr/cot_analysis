@@ -1,7 +1,7 @@
 """CME basis and perpetual funding: downloads and calculations.
 
 Basis: CME front-month futures close (Yahoo Finance) against the Coinbase spot price at the same hour.
-Funding: perpetual funding rates from several venues, annualised, plus an open-interest-weighted average.
+Funding: perpetual funding rates from several venues, annualised (Binance is the reference).
 """
 from __future__ import annotations
 
@@ -25,12 +25,10 @@ FUTURES = {"BTC": "BTC=F", "ETH": "ETH=F"}
 SPOT = {"BTC": "BTC-USD", "ETH": "ETH-USD"}
 CME_START = {"BTC": pd.Timestamp("2017-12-17"), "ETH": pd.Timestamp("2021-02-07")}
 MONTH_CODES = "FGHJKMNQUVXZ"
-VENUE_COLORS = {"Binance": "#e11d48", "OKX": "#0d9488", "Deribit": "#7c3aed", "Hyperliquid": "#059669",
-                "Bybit": "#2563eb"}
+VENUE_COLORS = {"Binance": "#e11d48", "OKX": "#0d9488", "Hyperliquid": "#059669", "Bybit": "#2563eb"}
 VENUES = {  # venue: (symbol per coin, first day of history to request)
     "Binance": ({"BTC": "BTCUSDT", "ETH": "ETHUSDT"}, pd.Timestamp("2019-09-01")),
     "OKX": ({"BTC": "BTC-USDT-SWAP", "ETH": "ETH-USDT-SWAP"}, None),
-    "Deribit": ({"BTC": "BTC-PERPETUAL", "ETH": "ETH-PERPETUAL"}, pd.Timestamp("2019-05-01")),
     "Hyperliquid": ({"BTC": "BTC", "ETH": "ETH"}, pd.Timestamp("2023-05-12")),
     "Bybit": ({"BTC": "BTCUSDT", "ETH": "ETHUSDT"}, pd.Timestamp("2020-03-25")),
 }
@@ -189,29 +187,6 @@ def curve_table(quotes: list[tuple[str, pd.Timestamp, pd.Timestamp, float]], spo
                      "Annualised basis (%)": premium * 365 / days if days >= MIN_DAYS else float("nan"),
                      "Note": "stale price" if date < newest else ""})
     return pd.DataFrame(rows)
-
-
-def constant_maturity(table: pd.DataFrame, target: float = 30) -> tuple[float, str] | None:
-    """Annualised basis at a fixed horizon, interpolated between the contracts either side of it.
-
-    Uses only fresh prices at least MIN_DAYS from expiry. Beyond the listed range, the nearest contract is used.
-    """
-    if table is None or table.empty:
-        return None
-    usable = table.loc[(table["Note"] == "") & (table["Days"] >= MIN_DAYS)].dropna(
-        subset=["Annualised basis (%)"]).sort_values("Days")
-    if usable.empty:
-        return None
-    below, above = usable.loc[usable["Days"] <= target], usable.loc[usable["Days"] >= target]
-    if not below.empty and not above.empty:
-        a, b = below.iloc[-1], above.iloc[0]
-        if b["Days"] == a["Days"]:
-            return float(a["Annualised basis (%)"]), a["Contract"]
-        weight = (target - a["Days"]) / (b["Days"] - a["Days"])
-        value = a["Annualised basis (%)"] + weight * (b["Annualised basis (%)"] - a["Annualised basis (%)"])
-        return float(value), f"{a['Contract']} and {b['Contract']}"
-    nearest = (above if below.empty else below).iloc[0 if below.empty else -1]
-    return float(nearest["Annualised basis (%)"]), f"{nearest['Contract']} only"
 
 
 def curve(coin: str, spot_hourly: pd.Series, months: int = 6) -> pd.DataFrame:
@@ -423,27 +398,6 @@ def okx_funding(inst: str, since: pd.Timestamp | None, first: pd.Timestamp | Non
                    [step] * len(rows))
 
 
-def deribit_funding(instrument: str, since: pd.Timestamp | None, first: pd.Timestamp) -> pd.DataFrame:
-    url = "https://www.deribit.com/api/v2/public/get_funding_rate_history"
-    start, end = (first if since is None else since), _now()
-    windows = []
-    while start < end:
-        stop = min(end, start + pd.Timedelta(days=30))
-        windows.append((start, stop))
-        start = stop
-
-    def page(window):
-        a, b = window
-        return get_json(url, {"instrument_name": instrument, "start_timestamp": _ms(a),
-                              "end_timestamp": _ms(b)}).get("result", [])
-
-    with ThreadPoolExecutor(max_workers=4) as pool:
-        rows = [row for result in pool.map(page, windows) for row in result]
-    if not rows:
-        raise DataError(f"Deribit: no funding data for {instrument}.")
-    return _events([r["timestamp"] for r in rows], [r["interest_1h"] for r in rows], [1] * len(rows))
-
-
 def hyperliquid_funding(coin: str, since: pd.Timestamp | None, first: pd.Timestamp) -> pd.DataFrame:
     """Hourly funding, at most 500 rates per answer: windows of 480 hours fetched in parallel.
 
@@ -477,64 +431,13 @@ def hyperliquid_funding(coin: str, since: pd.Timestamp | None, first: pd.Timesta
     return _events([r["time"] for r in rows], [r["fundingRate"] for r in rows], [1] * len(rows))
 
 
-FETCHERS = {"Binance": binance_funding, "OKX": okx_funding, "Deribit": deribit_funding,
-            "Hyperliquid": hyperliquid_funding, "Bybit": bybit_funding}
+FETCHERS = {"Binance": binance_funding, "OKX": okx_funding, "Hyperliquid": hyperliquid_funding,
+            "Bybit": bybit_funding}
 
 
 def fetch_funding(venue: str, coin: str, since: pd.Timestamp | None) -> pd.DataFrame:
     symbols, first = VENUES[venue]
     return FETCHERS[venue](symbols[coin], since, first)
-
-
-def open_interest(coin: str) -> dict[str, float]:
-    """Current perpetual open interest in US$ per venue; venues that fail are left out."""
-    symbols = {venue: VENUES[venue][0][coin] for venue in VENUES}
-
-    def binance():
-        try:
-            data = get_json("https://fapi.binance.com/fapi/v1/openInterest", {"symbol": symbols["Binance"]})
-            price = get_json("https://fapi.binance.com/fapi/v1/premiumIndex", {"symbol": symbols["Binance"]})
-            return float(data["openInterest"]) * float(price["markPrice"])
-        except DataError:
-            pass
-        for lag in (1, 2, 3):
-            day = _now().normalize() - pd.Timedelta(days=lag)
-            symbol = symbols["Binance"]
-            frame = _binance_file(f"https://data.binance.vision/data/futures/um/daily/metrics/{symbol}/"
-                                  f"{symbol}-metrics-{day:%Y-%m-%d}.zip")
-            column = next((c for c in frame if "open_interest_value" in c), None) if frame is not None else None
-            if column:
-                return float(frame[column].dropna().iloc[-1])
-        raise DataError("Binance metrics file not found")
-
-    def okx():
-        data = get_json("https://www.okx.com/api/v5/public/open-interest", {"instId": symbols["OKX"]})["data"]
-        return float(data[0]["oiUsd"])
-
-    def deribit():
-        data = get_json("https://www.deribit.com/api/v2/public/get_book_summary_by_instrument",
-                        {"instrument_name": symbols["Deribit"]})["result"][0]
-        # Inverse perpetual: open interest is quoted in US$.
-        return float(data["open_interest"])
-
-    def hyperliquid():
-        meta, contexts = get_json("https://api.hyperliquid.xyz/info", payload={"type": "metaAndAssetCtxs"})
-        names = [asset["name"] for asset in meta["universe"]]
-        context = contexts[names.index(symbols["Hyperliquid"])]
-        return float(context["openInterest"]) * float(context["markPx"])
-
-    def bybit():
-        data = get_json("https://api.bybit.com/v5/market/tickers", {"category": "linear", "symbol": symbols["Bybit"]})
-        return float(data["result"]["list"][0]["openInterestValue"])
-
-    result = {}
-    for venue, read in (("Binance", binance), ("OKX", okx), ("Deribit", deribit), ("Hyperliquid", hyperliquid),
-                        ("Bybit", bybit)):
-        try:
-            result[venue] = read()
-        except (DataError, KeyError, IndexError, ValueError, TypeError, requests.RequestException):
-            continue
-    return result
 
 
 def roll_consistency(basis: pd.DataFrame) -> pd.DataFrame:
@@ -563,13 +466,3 @@ def daily_funding(events: pd.DataFrame) -> pd.Series:
     return 100 * 24 * 365 * events["hourly"].resample("D").mean().dropna()
 
 
-def weighted_funding(daily: pd.DataFrame, weights: dict[str, float]) -> pd.Series:
-    """Average across venues using current open interest as weights, renormalised on each day to the venues
-    that have a value."""
-    columns = [c for c in daily if weights.get(c, 0) > 0]
-    if not columns:
-        return daily.mean(axis=1)
-    values = daily[columns]
-    w = pd.Series({c: weights[c] for c in columns})
-    present = values.notna().mul(w, axis=1)
-    return (values.fillna(0).mul(w, axis=1).sum(axis=1) / present.sum(axis=1)).where(present.sum(axis=1) > 0)

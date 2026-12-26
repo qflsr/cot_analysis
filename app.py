@@ -767,7 +767,6 @@ def main() -> None:
 
             with ThreadPoolExecutor(max_workers=4) as pool:
                 loaded = list(pool.map(load, derivatives.VENUES))
-            weights, _ = snapshot_cache(f"oi:{coin}").read(partial(derivatives.open_interest, coin), force=force)
         daily = pd.DataFrame({venue: series for venue, series, _ in loaded if series is not None and len(series)})
         failed = {venue: warn for venue, series, warn in loaded if series is None}
         for venue, warn in failed.items():
@@ -775,14 +774,10 @@ def main() -> None:
         if basis.empty and daily.empty:
             st.info("Neither the CME basis nor any funding source is available right now. Try again later.")
             return
-        weighted = derivatives.weighted_funding(daily, weights) if not daily.empty else pd.Series(dtype=float)
-        # The weighted average only where every available venue has data, so its mix of venues is constant.
-        common_start = max(daily[v].first_valid_index() for v in daily) if not daily.empty else None
-        weighted_recent = weighted.loc[common_start:] if common_start is not None else weighted
         binance = daily["Binance"].dropna() if "Binance" in daily else pd.Series(dtype=float)
 
-        newest = max(s.dropna().index[-1] for s in (basis.get("Premium (%)", pd.Series(dtype=float)), weighted)
-                     if s.notna().any())
+        newest = max(s.dropna().index[-1] for s in [basis.get("Premium (%)", pd.Series(dtype=float))]
+                     + [daily[v] for v in daily] if s.notna().any())
         data_end = newest.normalize() if end >= raw.index[-1] else end
         title.title(f"{coin} basis & funding · as of {data_end:%d %b %Y}")
         span = slice(start, data_end + pd.Timedelta(hours=23))
@@ -796,7 +791,7 @@ def main() -> None:
 
         annual = basis.get("Annualised basis (%)", pd.Series(dtype=float)).loc[:data_end]
         premium = basis.get("Premium (%)", pd.Series(dtype=float)).loc[:data_end]
-        funding7 = weighted_recent.loc[:data_end].dropna().rolling("7D").mean()
+        funding7 = binance.loc[:data_end].rolling("7D").mean()
         bill = tbill.loc[:data_end].dropna()
         last_annual = annual.dropna()
         last_bill = bill.iloc[-1] if len(bill) else float("nan")
@@ -805,35 +800,31 @@ def main() -> None:
             loaded_curve, _ = snapshot_cache(f"curve:{coin}").read(
                 lambda: derivatives.curve(coin, spot["open"]), force=force)
             curve_table = loaded_curve if isinstance(loaded_curve, pd.DataFrame) else pd.DataFrame()
-        fixed = derivatives.constant_maturity(curve_table)
         items = []
-        headline = float("nan")
-        if fixed is not None:
-            headline = fixed[0]
-            settled = curve_table["Price date"].max()
-            items.append((f"CME basis, 30-day constant maturity ({settled:%d %b})", f"{headline:.1f}%", float("nan"),
-                          f"Interpolated from {fixed[1]} closes"))
-        elif len(last_annual):
-            headline = last_annual.iloc[-1]
-            row = basis.loc[last_annual.index[-1]]
-            items.append((f"CME basis, front month ({last_annual.index[-1]:%d %b})", f"{headline:.1f}%",
-                          float("nan"), f"Premium {row['Premium (%)']:+.2f}% · {row['Days to expiry']:.0f} days "
-                                        f"to {row['Expiry']:%d %b} expiry"))
-        if pd.notna(headline):
-            spread = headline - last_bill
-            items.append(("Basis minus 3-month T-bill", f"{spread:+.1f} pp", spread,
-                          f"T-bill {last_bill:.2f}%" if pd.notna(last_bill) else ""))
+        priced = basis.loc[:data_end].dropna(subset=["Premium (%)"]) if not basis.empty else basis
+        if len(priced):
+            # Same measure as the chart: the front month at its last settlement.
+            row, day = priced.iloc[-1], priced.index[-1]
+            annual_now = row["Annualised basis (%)"]
+            detail = f"Premium {row['Premium (%)']:+.2f}% · {row['Days to expiry']:.0f} days to {row['Expiry']:%d %b}"
+            if pd.notna(annual_now):
+                items.append((f"CME basis, front month ({day:%d %b})", f"{annual_now:.1f}%", float("nan"), detail))
+                spread = annual_now - last_bill
+                items.append(("Basis minus 3-month T-bill", f"{spread:+.1f} pp", spread,
+                              f"T-bill {last_bill:.2f}%" if pd.notna(last_bill) else ""))
+            else:
+                items.append((f"CME basis, front month ({day:%d %b})", "—", float("nan"),
+                              f"{detail}: not annualised within {derivatives.MIN_DAYS} days of expiry"))
         if len(funding7):
             # Neutral colour: high funding means expensive leverage, not good news.
-            items.append(("Funding, OI-weighted (7-day avg)", f"{funding7.iloc[-1]:.1f}%", float("nan"),
-                          "Longs pay shorts" if funding7.iloc[-1] > 0 else "Shorts pay longs"))
+            items.append((f"Funding, Binance (7-day avg to {funding7.index[-1]:%d %b})", f"{funding7.iloc[-1]:.1f}%",
+                          float("nan"), "Longs pay shorts" if funding7.iloc[-1] > 0 else "Shorts pay longs"))
         cards(items)
-        since = f" since {common_start:%d %b %Y}" if common_start is not None else ""
-        st.caption("Card: today's curve interpolated at 30 days. Chart: CME front-month close (Yahoo Finance) vs "
-                   "Coinbase spot at the 15:00 Chicago settlement hour, not annualised within "
-                   f"{derivatives.MIN_DAYS} days of expiry. T-bill converted to a 365-day simple yield, like the "
-                   "basis. Funding, annualised: Binance over its whole history (the largest venue), and the "
-                   f"average of all venues weighted by current open interest{since}, when all of them have data.")
+        st.caption("Basis: CME front-month close (Yahoo Finance) vs Coinbase spot at the 15:00 Chicago settlement "
+                   f"hour, not annualised within {derivatives.MIN_DAYS} days of expiry; the card shows the last "
+                   "settlement of the chart. T-bill converted to a 365-day simple yield, like the basis. Funding, "
+                   "annualised: Binance, the largest venue (on US servers its public files stop at the end of last "
+                   "month).")
 
         st.subheader(f"Basis, funding and T-bill (% per year){price_comparison}",
                      help="A basis trade buys spot (or an ETF) and sells CME futures: it earns the basis. "
@@ -843,9 +834,6 @@ def main() -> None:
         line(fig, smoothed(annual).loc[span], "CME basis (annualised)", theme.BLUE, 1, suffix="%")
         if len(binance):
             line(fig, smoothed(binance).loc[span], "Funding, Binance", theme.AMBER, 1, suffix="%")
-        if len(weighted_recent):
-            line(fig, smoothed(weighted_recent).loc[span], "Funding, all venues (OI-weighted)", theme.ROSE, 1,
-                 width=2, dash="dot", suffix="%")
         if len(bill):
             line(fig, bill.loc[span], "3-month T-bill", theme.TEAL, 2, dash="dash", width=2, suffix="%")
         zero_line(fig)
@@ -854,7 +842,6 @@ def main() -> None:
         show(fig, key="basis_main")
 
         if not daily.empty:
-            share = {v: w / sum(weights.values()) for v, w in weights.items()} if weights else {}
             st.subheader("Funding by venue (% per year)",
                          help="Venues differ: a large gap between them is itself a signal. Annualised: a rate of "
                               "0.01% every 8 hours is about 11% per year. OKX only keeps about three months.")
@@ -867,12 +854,10 @@ def main() -> None:
                 line(fig, smoothed(daily[venue]).loc[span], venue, venue_colors[venue], 1, width=2, suffix="%")
             zero_line(fig)
             show(fig, key="funding_venues")
-            notes = [f"{venue} {share[venue]:.0%}" for venue in sorted(share, key=share.get, reverse=True)]
             missing = [v for v in derivatives.VENUES if v not in daily.columns]
-            st.caption(("Weights (current open interest): " + ", ".join(notes) + ". " if notes else "")
-                       + (f"Not available from this server: {', '.join(missing)} (Bybit and the Binance API refuse "
-                          "US servers such as Streamlit Cloud; Binance then falls back to its daily files)."
-                          if missing else ""))
+            if missing:
+                st.caption(f"Not available from this server: {', '.join(missing)}. Bybit and the Binance API refuse "
+                           "US servers such as Streamlit Cloud; Binance then uses its monthly public files.")
 
         if not premium.empty:
             st.subheader("CME curve, last settlement",
