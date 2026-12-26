@@ -445,17 +445,33 @@ def deribit_funding(instrument: str, since: pd.Timestamp | None, first: pd.Times
 
 
 def hyperliquid_funding(coin: str, since: pd.Timestamp | None, first: pd.Timestamp) -> pd.DataFrame:
+    """Hourly funding, at most 500 rates per answer: windows of 480 hours fetched in parallel.
+
+    A window that comes back full (possible if Hyperliquid ever pays more often) is completed page by page.
+    """
     url = "https://api.hyperliquid.xyz/info"
-    cursor, end, rows = _ms(first if since is None else since), _ms(_now()), []
-    for _ in range(200):
-        page = get_json(url, payload={"type": "fundingHistory", "coin": coin, "startTime": cursor})
-        if not page:
-            break
-        rows += page
-        last = max(int(r["time"]) for r in page)
-        if last <= cursor or last >= end - 3_600_000:
-            break
-        cursor = last + 1
+    start, end = (first if since is None else since), _now()
+    windows = []
+    while start < end:
+        stop = min(end, start + pd.Timedelta(hours=480))
+        windows.append((start, stop))
+        start = stop
+
+    def window(bounds):
+        a, b = _ms(bounds[0]), _ms(bounds[1])
+        rows = []
+        while a < b:
+            page = get_json(url, payload={"type": "fundingHistory", "coin": coin, "startTime": a, "endTime": b})
+            if not page:
+                break
+            rows += page
+            if len(page) < 500:
+                break
+            a = max(int(r["time"]) for r in page) + 1
+        return rows
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        rows = [row for result in pool.map(window, windows) for row in result]
     if not rows:
         raise DataError(f"Hyperliquid: no funding data for {coin}.")
     return _events([r["time"] for r in rows], [r["fundingRate"] for r in rows], [1] * len(rows))
@@ -519,6 +535,25 @@ def open_interest(coin: str) -> dict[str, float]:
         except (DataError, KeyError, IndexError, ValueError, TypeError, requests.RequestException):
             continue
     return result
+
+
+def roll_consistency(basis: pd.DataFrame) -> pd.DataFrame:
+    """Premium on the last trading day before each expiry.
+
+    Near expiry the front month converges to spot, so this should be close to 0. A premium similar to the
+    next contract's instead would mean the continuous series had already moved to the next month.
+    """
+    if basis.empty:
+        return pd.DataFrame()
+    rows = []
+    for expiry, group in basis.dropna(subset=["Premium (%)"]).groupby("Expiry"):
+        last = group.loc[group.index < expiry]
+        if last.empty:
+            continue
+        day = last.index[-1]
+        rows.append({"Expiry": expiry, "Last day before expiry": day,
+                     "Days to expiry": last["Days to expiry"].iloc[-1], "Premium (%)": last["Premium (%)"].iloc[-1]})
+    return pd.DataFrame(rows)
 
 
 def daily_funding(events: pd.DataFrame) -> pd.Series:

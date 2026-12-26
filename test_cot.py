@@ -533,5 +533,25 @@ class COTTests(unittest.TestCase):
         # 22:30 UTC = 16:30 Chicago: today's session is finished.
         self.assertEqual(last_completed_session(pd.Timestamp("2026-12-17 22:30")), pd.Timestamp("2026-12-17"))
 
+    def test_hyperliquid_windows_and_roll_consistency(self):
+        from derivatives import basis_frame, hyperliquid_funding, roll_consistency
+
+        calls = []
+
+        def reply(url, params=None, payload=None):
+            calls.append(payload)
+            return [{"time": payload["startTime"], "fundingRate": "0.0000125"}]
+
+        with patch("derivatives.get_json", side_effect=reply), \
+                patch("derivatives._now", return_value=pd.Timestamp("2026-02-01")):
+            events = hyperliquid_funding("BTC", None, pd.Timestamp("2026-01-01"))
+        self.assertTrue(all(c["endTime"] - c["startTime"] <= 480 * 3_600_000 for c in calls))
+        self.assertEqual(len(events), len(calls))
+        futures = pd.Series([100.0, 100.05], index=pd.DatetimeIndex(["2026-12-22", "2026-12-23"]))
+        spot = pd.Series(100.0, index=pd.date_range("2026-12-20", "2026-12-25", freq="h"))
+        rolls = roll_consistency(basis_frame(futures, spot))
+        self.assertEqual(rolls["Last day before expiry"].iloc[0], pd.Timestamp("2026-12-23"))
+        self.assertAlmostEqual(rolls["Premium (%)"].iloc[0], 0.05)
+
 if __name__ == "__main__":
     unittest.main()

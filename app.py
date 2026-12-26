@@ -893,7 +893,8 @@ def main() -> None:
 
         if not annual.dropna().empty:
             st.subheader("Basis vs. CME positioning",
-                         help="Weekly: basis averaged over the 7 days to each report date. Leveraged funds' "
+                         help="Basis at the CME settlement of each report date, the same day as the positions "
+                              "(empty when that day is within the last days before expiry). Leveraged funds' "
                               "shorts tend to rise with the basis when the basis trade is popular.")
             left, right = st.columns([3, 2])
             with left:
@@ -901,7 +902,8 @@ def main() -> None:
                                   key=f"basis_actors_{market.family}", label_visibility="collapsed")
             with right:
                 with_etf = st.toggle("Add weekly ETF flows", key="basis_etf")
-            weekly_basis = at_report_dates(annual.dropna().rolling("7D").mean(), hist.index)
+            # Basis at the settlement of each report date (positions are as of that day's close), not an average.
+            weekly_basis = annual.reindex(hist.index)
             fig = figure()
             nets = {}
             for actor in chosen:
@@ -953,6 +955,12 @@ def main() -> None:
             if not daily.empty:
                 st.write("Funding history per venue: " + ", ".join(
                     f"{v} from {daily[v].first_valid_index():%b %Y}" for v in daily))
+            if not basis.empty:
+                rolls = derivatives.roll_consistency(basis).tail(24)
+                if not rolls.empty:
+                    st.write("Roll check: premium on the last trading day before each expiry. Close to 0 means "
+                             "Yahoo's continuous series was still on the expiring contract, as the basis assumes.")
+                    st.dataframe(rolls.sort_values("Expiry", ascending=False), hide_index=True, width="stretch")
             if basis_error:
                 st.write(f"Basis error: {basis_error}")
             if failed:
