@@ -219,20 +219,50 @@ def last_completed_session(now: pd.Timestamp) -> pd.Timestamp:
     return date if local.hour * 60 + local.minute >= 16 * 60 + 15 else date - pd.Timedelta(days=1)
 
 
-def bond_equivalent(discount_pct: pd.Series, days: int = 91) -> pd.Series:
-    """T-bill discount rate (360-day, quoted on face value, as ^IRX) to a simple 365-day yield.
+TREASURY = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/"
+            "{year}/all?type=daily_treasury_bill_rates&field_tdr_date_value={year}&page&_format=csv")
 
-    Same convention as the annualised basis: yield = 365 x d / (360 - d x days).
-    """
-    d = discount_pct / 100
-    return 100 * 365 * d / (360 - d * days)
+
+def to_365_days(dates: pd.DatetimeIndex, yields: pd.Series) -> pd.Series:
+    """Treasury coupon equivalents use a 366-day year when the year after the date contains 29 February;
+    restate those on 365 days, the day count of the annualised basis."""
+    def leap_ahead(day: pd.Timestamp) -> bool:
+        for year in (day.year, day.year + 1):
+            try:
+                feb29 = pd.Timestamp(year=year, month=2, day=29)
+            except ValueError:
+                continue
+            if day < feb29 <= day + pd.DateOffset(years=1):
+                return True
+        return False
+
+    factor = pd.Series([365 / 366 if leap_ahead(d) else 1.0 for d in dates], index=yields.index)
+    return yields * factor
+
+
+def treasury_bill_frame(text: str) -> pd.DataFrame:
+    frame = pd.read_csv(io.StringIO(text))
+    column = next(c for c in frame if c.upper().startswith("4 WEEKS") and "COUPON" in c.upper())
+    dates = pd.DatetimeIndex(pd.to_datetime(frame["Date"], format="%m/%d/%Y"), name="date")
+    values = pd.Series(pd.to_numeric(frame[column], errors="coerce").to_numpy(), index=dates)
+    values = to_365_days(dates, values)
+    return values.rename("close").to_frame().dropna().sort_index()
 
 
 def fetch_rates(since: pd.Timestamp | None) -> pd.DataFrame:
-    """US 13-week T-bill yield (%), the cash return a basis trade has to beat."""
-    from market_data import yahoo_daily
-
-    return yahoo_daily("^IRX", pd.Timestamp("2017-12-01") if since is None else since, _now().normalize())
+    """US Treasury 4-week bill, coupon equivalent (yield on the purchase price), on a 365-day year (%)."""
+    first = 2017 if since is None else since.year
+    frames = []
+    for year in range(first, _now().year + 1):
+        try:
+            response = requests.get(TREASURY.format(year=year), headers=HEADERS, timeout=(10, 30))
+            response.raise_for_status()
+        except requests.RequestException as exc:
+            raise DataError(f"home.treasury.gov: {exc}") from exc
+        frames.append(treasury_bill_frame(response.text))
+    if not frames:
+        raise DataError("US Treasury: no bill rates.")
+    return pd.concat(frames).sort_index()
 
 
 # --- funding -----------------------------------------------------------------------------------------------

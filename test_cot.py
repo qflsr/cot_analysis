@@ -432,7 +432,7 @@ class COTTests(unittest.TestCase):
         self.assertFalse(app.exception)
         self.assertIn("basis & funding", app.title[0].value)
         names = {trace.get("name") for trace in json.loads(app.get("plotly_chart")[0].proto.spec)["data"]}
-        self.assertTrue({"CME basis (annualised)", "Funding, Binance", "3-month T-bill"} <= names)
+        self.assertTrue({"CME basis (annualised)", "Funding, Binance", "4-week T-bill"} <= names)
         self.assertFalse(any("all venues" in str(n) for n in names))
         self.assertTrue(any("CME basis, front month" in md.value for md in app.markdown))
         self.assertTrue(any("Funding, Binance (7-day avg" in md.value for md in app.markdown))
@@ -484,12 +484,16 @@ class COTTests(unittest.TestCase):
         self.assertAlmostEqual(table.loc[1, "Premium (%)"], 1.0)
         self.assertEqual(list(table["Note"]), ["", "stale price"])
 
-    def test_tbill_discount_rate_becomes_simple_365_day_yield(self):
-        from derivatives import bond_equivalent
+    def test_treasury_four_week_coupon_equivalent_on_365_days(self):
+        from derivatives import treasury_bill_frame
 
-        self.assertAlmostEqual(bond_equivalent(pd.Series([4.0])).iloc[0], 4.097, places=3)
-        self.assertEqual(bond_equivalent(pd.Series([0.0])).iloc[0], 0)
-
+        text = ('Date,"4 WEEKS BANK DISCOUNT","4 WEEKS COUPON EQUIVALENT","6 WEEKS BANK DISCOUNT"\n'
+                "12/24/2026,4.16,4.23,4.23\n03/02/2027,4.00,4.10,4.10\n")
+        frame = treasury_bill_frame(text)
+        # 24 Dec 2026: the next year has no 29 February (2027) -> unchanged.
+        self.assertAlmostEqual(frame.loc["2026-12-24", "close"], 4.23)
+        # 2 Mar 2027: the year after contains 29 Feb 2028 -> restated on 365 days.
+        self.assertAlmostEqual(frame.loc["2027-03-02", "close"], 4.10 * 365 / 366)
     def test_binance_estimate_follows_the_published_formula(self):
         from derivatives import binance_estimated_funding
 

@@ -750,8 +750,8 @@ def main() -> None:
                 data_warning("CME basis unavailable (Yahoo Finance or Coinbase did not answer). "
                              "Details under Data checks.", exc)
             try:
-                rates, _ = price_cache("^IRX").read(derivatives.fetch_rates, force=force)
-                tbill = derivatives.bond_equivalent(rates["close"])
+                rates, _ = price_cache("treasury:4w").read(derivatives.fetch_rates, force=force)
+                tbill = rates["close"]
             except DataError as exc:
                 LOGGER.warning("T-bill unavailable %s", exc)
                 tbill = pd.Series(dtype=float)
@@ -810,7 +810,7 @@ def main() -> None:
             if pd.notna(annual_now):
                 items.append((f"CME basis, front month ({day:%d %b})", f"{annual_now:.1f}%", float("nan"), detail))
                 spread = annual_now - last_bill
-                items.append(("Basis minus 3-month T-bill", f"{spread:+.1f} pp", spread,
+                items.append(("Basis minus 4-week T-bill", f"{spread:+.1f} pp", spread,
                               f"T-bill {last_bill:.2f}%" if pd.notna(last_bill) else ""))
             else:
                 items.append((f"CME basis, front month ({day:%d %b})", "—", float("nan"),
@@ -822,7 +822,8 @@ def main() -> None:
         cards(items)
         st.caption("Basis: CME front-month close (Yahoo Finance) vs Coinbase spot at the 15:00 Chicago settlement "
                    f"hour, not annualised within {derivatives.MIN_DAYS} days of expiry; the card shows the last "
-                   "settlement of the chart. T-bill converted to a 365-day simple yield, like the basis. Funding, "
+                   "settlement of the chart. T-bill: US Treasury 4-week bill, coupon equivalent on a 365-day year, "
+                   "like the basis. Funding, "
                    "annualised: Binance, the largest venue (on US servers its public files stop at the end of last "
                    "month).")
 
@@ -835,7 +836,7 @@ def main() -> None:
         if len(binance):
             line(fig, smoothed(binance).loc[span], "Funding, Binance", theme.AMBER, 1, suffix="%")
         if len(bill):
-            line(fig, bill.loc[span], "3-month T-bill", theme.TEAL, 2, dash="dash", width=2, suffix="%")
+            line(fig, bill.loc[span], "4-week T-bill", theme.TEAL, 2, dash="dash", width=2, suffix="%")
         zero_line(fig)
         price_line(fig, daily_price.loc[start:data_end] if not daily_price.empty else daily_price,
                    price_label, quote_unit)
@@ -942,6 +943,14 @@ def main() -> None:
                 st.write("Funding history per venue: " + ", ".join(
                     f"{v} from {daily[v].first_valid_index():%b %Y}" for v in daily))
             if not basis.empty:
+                moves = basis.loc[start:data_end, ["Futures", "Spot", "Expiry", "Days to expiry", "Premium (%)",
+                                                   "Annualised basis (%)"]].copy()
+                moves["Change vs previous day (pp)"] = moves["Annualised basis (%)"].diff()
+                top = moves.dropna(subset=["Change vs previous day (pp)"])
+                top = top.loc[top["Change vs previous day (pp)"].abs().sort_values(ascending=False).index[:15]]
+                if not top.empty:
+                    st.write("Largest day-to-day changes of the annualised basis in the period:")
+                    st.dataframe(top, width="stretch")
                 rolls = derivatives.roll_consistency(basis).tail(24)
                 if not rolls.empty:
                     st.write("Roll check: premium on the last trading day before each expiry. Close to 0 means "
