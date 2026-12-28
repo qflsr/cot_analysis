@@ -102,6 +102,33 @@ def front_contracts(dates: pd.DatetimeIndex) -> pd.Series:
     return pd.Series(calendar[position], index=dates)
 
 
+def no_settlement_days(start: pd.Timestamp, end: pd.Timestamp) -> pd.Series:
+    """Trade dates without the regular 15:00 Chicago settlement of CME crypto futures, with the reason.
+
+    US exchange holidays (no settlement), and the early 12:00 CT settlement on the day after Thanksgiving and
+    on 24 December (CME holiday settlement schedules).
+    """
+    from pandas.tseries.holiday import (GoodFriday, Holiday, USLaborDay, USMartinLutherKingJr, USMemorialDay,
+                                        USPresidentsDay, USThanksgivingDay, nearest_workday)
+
+    rules = [Holiday("New Year's Day", month=1, day=1, observance=nearest_workday), USMartinLutherKingJr,
+             USPresidentsDay, GoodFriday, USMemorialDay,
+             Holiday("Juneteenth", month=6, day=19, start_date="2022-06-19", observance=nearest_workday),
+             Holiday("Independence Day", month=7, day=4, observance=nearest_workday), USLaborDay,
+             USThanksgivingDay, Holiday("Christmas", month=12, day=25, observance=nearest_workday)]
+    days = {}
+    for rule in rules:
+        for day in rule.dates(start - pd.Timedelta(days=7), end + pd.Timedelta(days=7)):
+            days[pd.Timestamp(day)] = "US holiday: no settlement"
+    for thanksgiving in USThanksgivingDay.dates(start - pd.Timedelta(days=7), end + pd.Timedelta(days=7)):
+        days.setdefault(pd.Timestamp(thanksgiving) + pd.Timedelta(days=1), "Early settlement 12:00 CT")
+    for year in range(start.year, end.year + 1):
+        eve = pd.Timestamp(year=year, month=12, day=24)
+        if eve.weekday() < 5:
+            days.setdefault(eve, "Early settlement 12:00 CT")
+    return pd.Series(days, dtype=object).sort_index()
+
+
 def contract_symbol(root: str, expiry: pd.Timestamp) -> str:
     return f"{root}{MONTH_CODES[expiry.month - 1]}{expiry:%y}.CME"
 
@@ -114,6 +141,9 @@ def basis_frame(futures: pd.Series, spot_hourly: pd.Series) -> pd.DataFrame:
     futures: front-month daily close by trade date. spot_hourly: spot price at the start of each UTC hour.
     Premium (%) = futures / spot - 1 with spot taken at the CME settlement hour.
     Annualised (%) = premium x 365 / days to expiry; left empty within MIN_DAYS of expiry.
+    No premium on days whose Yahoo close is not a 15:00 Chicago price of the front month: expiry days (the
+    close is the expiring contract's final settlement at 16:00 London) and days without the regular
+    settlement (US holidays, early settlements). The reason is in the "Excluded" column.
     """
     futures = futures.dropna().sort_index()
     futures = futures.loc[~futures.index.duplicated(keep="last")]
@@ -125,7 +155,14 @@ def basis_frame(futures: pd.Series, spot_hourly: pd.Series) -> pd.DataFrame:
     days = (expiry_time - settle) / pd.Timedelta(days=1)
     frame = pd.DataFrame({"Futures": futures.to_numpy(), "Spot": spot, "Expiry": expiry.to_numpy(),
                           "Days to expiry": days}, index=futures.index)
-    frame["Premium (%)"] = 100 * (frame["Futures"] / frame["Spot"] - 1)
+    excluded = pd.Series("", index=frame.index, dtype=object)
+    if len(frame):
+        special = no_settlement_days(frame.index.min(), frame.index.max())
+        excluded.loc[frame.index.isin(special.index)] = special.reindex(frame.index).dropna()
+        calendar = expiries(frame.index.min() - pd.Timedelta(days=40), frame.index.max())
+        excluded.loc[frame.index.isin(calendar)] = "Expiry day: final settlement of the expiring contract"
+    frame["Excluded"] = excluded
+    frame["Premium (%)"] = (100 * (frame["Futures"] / frame["Spot"] - 1)).where(excluded == "")
     frame["Annualised basis (%)"] = (frame["Premium (%)"] * 365 / frame["Days to expiry"]).where(
         frame["Days to expiry"] >= MIN_DAYS)
     return frame
@@ -181,11 +218,14 @@ def curve_table(quotes: list[tuple[str, pd.Timestamp, pd.Timestamp, float]], spo
         priced_at = min(at_local_hour(pd.DatetimeIndex([date]), SETTLEMENT)[0], now)
         reference = spot.asof(priced_at) if not spot.empty and priced_at >= spot.index[0] else float("nan")
         days = (at_local_hour(pd.DatetimeIndex([expiry]), EXPIRY)[0] - priced_at) / pd.Timedelta(days=1)
-        premium = 100 * (price / reference - 1)
+        special = no_settlement_days(date, date)
+        irregular = date in special.index or date == expiry
+        premium = float("nan") if irregular else 100 * (price / reference - 1)
+        note = ("no regular settlement that day" if irregular else "") or ("stale price" if date < newest else "")
         rows.append({"Contract": contract, "Expiry": expiry, "Days": days, "Price": price,
                      "Price date": date, "Spot then": reference, "Premium (%)": premium,
                      "Annualised basis (%)": premium * 365 / days if days >= MIN_DAYS else float("nan"),
-                     "Note": "stale price" if date < newest else ""})
+                     "Note": note})
     return pd.DataFrame(rows)
 
 

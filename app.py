@@ -962,6 +962,11 @@ def main() -> None:
                 st.write("Funding history per venue: " + ", ".join(
                     f"{v} from {daily[v].first_valid_index():%b %Y}" for v in daily))
             if not basis.empty:
+                shown_excl = basis.loc[start:data_end, "Excluded"]
+                counts = shown_excl.loc[shown_excl != ""].value_counts()
+                if len(counts):
+                    st.write("Days without a basis (Yahoo's close is not a 15:00 Chicago front-month price): "
+                             + "; ".join(f"{reason}: {n}" for reason, n in counts.items()) + ".")
                 moves = basis.loc[start:data_end, ["Futures", "Spot", "Expiry", "Days to expiry", "Premium (%)",
                                                    "Annualised basis (%)"]].copy()
                 moves["Change vs previous day (pp)"] = moves["Annualised basis (%)"].diff()

@@ -566,5 +566,24 @@ class COTTests(unittest.TestCase):
         self.assertFalse(merged.loc["2026-12-01 00:00", "estimated"])
         self.assertAlmostEqual(merged.loc["2026-12-01 00:00", "hourly"], 0.00015 / 8)
 
+    def test_basis_skips_expiry_days_holidays_and_early_settlements(self):
+        from derivatives import basis_frame, no_settlement_days
+
+        special = no_settlement_days(pd.Timestamp("2025-01-01"), pd.Timestamp("2025-12-31"))
+        self.assertEqual(special.loc["2025-12-24"], "Early settlement 12:00 CT")
+        self.assertEqual(special.loc["2025-11-28"], "Early settlement 12:00 CT")
+        self.assertEqual(special.loc["2025-05-26"], "US holiday: no settlement")
+        self.assertEqual(special.loc["2025-04-18"], "US holiday: no settlement")  # Good Friday
+        self.assertNotIn(pd.Timestamp("2025-10-13"), special.index)  # Columbus Day: CME open
+        dates = pd.DatetimeIndex(["2025-05-23", "2025-05-26", "2025-05-30", "2025-06-02"])
+        futures = pd.Series(101.0, index=dates)
+        spot = pd.Series(100.0, index=pd.date_range("2025-05-20", "2025-06-05", freq="h"))
+        frame = basis_frame(futures, spot)
+        self.assertTrue(pd.notna(frame.loc["2025-05-23", "Premium (%)"]))
+        self.assertTrue(pd.isna(frame.loc["2025-05-26", "Premium (%)"]))  # Memorial Day
+        self.assertTrue(pd.isna(frame.loc["2025-05-30", "Premium (%)"]))  # May expiry
+        self.assertTrue(frame.loc["2025-05-30", "Excluded"].startswith("Expiry day"))
+        self.assertTrue(pd.notna(frame.loc["2025-06-02", "Premium (%)"]))
+
 if __name__ == "__main__":
     unittest.main()

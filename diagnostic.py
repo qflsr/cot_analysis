@@ -241,29 +241,41 @@ def binance_estimate_check(symbol: str) -> str:
 
 
 def yahoo_close_check(symbol: str = "BTC=F") -> str:
-    """Is Yahoo's daily close the 15:00 Chicago settlement, or the last trade before the 16:00 close?"""
+    """Is Yahoo's daily close the 15:00 Chicago settlement? Two years of hourly bars: for each regular day,
+    compare the close with the price at 15:00 (close of the 14:00 bar) and at 16:00 (close of the 15:00 bar)."""
     import yfinance as yf
 
+    from derivatives import expiries, no_settlement_days
+
     ticker = yf.Ticker(symbol)
-    daily = ticker.history(period="10d", auto_adjust=False, timeout=20)["Close"].dropna()
-    minutes = ticker.history(period="7d", interval="1m", auto_adjust=False, timeout=20)["Close"].dropna()
-    if daily.empty or minutes.empty:
+    daily = ticker.history(period="2y", auto_adjust=False, timeout=30)["Close"].dropna()
+    hourly = ticker.history(period="730d", interval="60m", auto_adjust=False, timeout=30)["Close"].dropna()
+    if daily.empty or hourly.empty:
         raise RuntimeError("no data")
-    minutes.index = pd.DatetimeIndex(minutes.index).tz_convert("America/Chicago")
-    rows = []
-    for stamp, close in daily.items():
-        day = pd.Timestamp(stamp).tz_localize(None).normalize()
-        before_15 = minutes.loc[(minutes.index.tz_localize(None) < day + pd.Timedelta(hours=15))
-                                & (minutes.index.tz_localize(None) >= day + pd.Timedelta(hours=14))]
-        before_16 = minutes.loc[(minutes.index.tz_localize(None) < day + pd.Timedelta(hours=16))
-                                & (minutes.index.tz_localize(None) >= day + pd.Timedelta(hours=15))]
-        if before_15.empty or before_16.empty:
+    hourly.index = pd.DatetimeIndex(hourly.index).tz_convert("America/Chicago").tz_localize(None)
+    daily.index = pd.DatetimeIndex(daily.index).tz_localize(None).normalize()
+    skip = set(no_settlement_days(daily.index.min(), daily.index.max()).index)
+    skip |= set(expiries(daily.index.min() - pd.Timedelta(days=40), daily.index.max()))
+    at15 = at16 = 0
+    odd = []
+    for day, close in daily.items():
+        if day in skip:
             continue
-        rows.append(f"{day:%d %b}: close {close:,.0f} · last trade before 15:00 {before_15.iloc[-1]:,.0f} · "
-                    f"before 16:00 {before_16.iloc[-1]:,.0f}")
-    if not rows:
-        raise RuntimeError("no day with minute data")
-    return " | ".join(rows[-5:])
+        p15 = hourly.get(day + pd.Timedelta(hours=14))
+        p16 = hourly.get(day + pd.Timedelta(hours=15))
+        if p15 is None or p16 is None or pd.isna(p15) or pd.isna(p16):
+            continue
+        g15, g16 = abs(close / p15 - 1), abs(close / p16 - 1)
+        if g15 <= g16:
+            at15 += 1
+        else:
+            at16 += 1
+            odd.append(f"{day:%d %b %y} (close {close:,.0f}, 15:00 {p15:,.0f}, 16:00 {p16:,.0f})")
+    total = at15 + at16
+    if not total:
+        raise RuntimeError("no day with hourly data")
+    return (f"{total} regular days: close nearer the 15:00 price on {at15} ({at15 / total:.0%}), nearer 16:00 on "
+            f"{at16}" + (f" · 16:00 days: {'; '.join(odd[-10:])}" if odd else ""))
 
 
 def treasury_bills() -> str:
@@ -283,7 +295,8 @@ CHECKS = [
     ("CME basis", "Yahoo ETH=F (continuous)", lambda: yahoo_continuous("ETH=F")),
     ("CME basis", "Yahoo BTC monthly contracts", lambda: yahoo_contracts("BTC")),
     ("CME basis", "Yahoo ETH monthly contracts", lambda: yahoo_contracts("ETH")),
-    ("CME close", "Yahoo daily close vs minute prices (BTC=F)", lambda: yahoo_close_check("BTC=F")),
+    ("CME close", "Yahoo daily close vs 15:00 / 16:00 prices, 2 years (BTC=F)", lambda: yahoo_close_check("BTC=F")),
+    ("CME close", "Yahoo daily close vs 15:00 / 16:00 prices, 2 years (ETH=F)", lambda: yahoo_close_check("ETH=F")),
     ("CME roll", "BTC=F roll vs monthly contracts", lambda: roll_check("BTC", "BTC=F")),
     ("CME roll", "ETH=F roll vs monthly contracts", lambda: roll_check("ETH", "ETH=F")),
     ("Spot", "Coinbase hourly BTC-USD", lambda: coinbase_hourly("BTC-USD")),
