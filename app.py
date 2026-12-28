@@ -761,20 +761,35 @@ def main() -> None:
             def load(venue: str):
                 try:
                     events, warn = caches[venue].read(partial(derivatives.fetch_funding, venue, coin), force=force)
-                    return venue, derivatives.daily_funding(events), warn
+                    return venue, derivatives.daily_funding(events), derivatives.estimated_days(events), warn
                 except DataError as exc:
-                    return venue, None, str(exc)
+                    return venue, None, pd.DatetimeIndex([]), str(exc)
 
             with ThreadPoolExecutor(max_workers=4) as pool:
                 loaded = list(pool.map(load, derivatives.VENUES))
-        daily = pd.DataFrame({venue: series for venue, series, _ in loaded if series is not None and len(series)})
-        failed = {venue: warn for venue, series, warn in loaded if series is None}
+        daily = pd.DataFrame({venue: series for venue, series, _, _ in loaded if series is not None and len(series)})
+        estimated = {venue: days for venue, _, days, _ in loaded}
+        failed = {venue: warn for venue, series, _, warn in loaded if series is None}
         for venue, warn in failed.items():
             LOGGER.warning("Funding %s unavailable %s", venue, warn)
         if basis.empty and daily.empty:
             st.info("Neither the CME basis nor any funding source is available right now. Try again later.")
             return
         binance = daily["Binance"].dropna() if "Binance" in daily else pd.Series(dtype=float)
+
+        def funding_lines(fig: go.Figure, series: pd.Series, name: str, color: str, venue: str, width: float) -> None:
+            """Official rates as a solid line; days rebuilt from Binance's premium index as a dotted line."""
+            days = estimated.get(venue, pd.DatetimeIndex([]))
+            shown = smoothed(series).loc[span]
+            if len(days) == 0:
+                line(fig, shown, name, color, 1, width=width, suffix="%")
+                return
+            first = days.min()
+            line(fig, shown.loc[shown.index < first], name, color, 1, width=width, suffix="%")
+            # Start the dotted part at the last official day so the two parts join.
+            tail = shown.loc[shown.index >= (shown.loc[shown.index < first].index.max()
+                                             if (shown.index < first).any() else first)]
+            line(fig, tail, f"{name} (estimated)", color, 1, width=width, dash="dot", suffix="%")
 
         newest = max(s.dropna().index[-1] for s in [basis.get("Premium (%)", pd.Series(dtype=float))]
                      + [daily[v] for v in daily] if s.notna().any())
@@ -817,15 +832,19 @@ def main() -> None:
                               f"{detail}: not annualised within {derivatives.MIN_DAYS} days of expiry"))
         if len(funding7):
             # Neutral colour: high funding means expensive leverage, not good news.
+            window_days = pd.date_range(funding7.index[-1] - pd.Timedelta(days=6), funding7.index[-1])
+            rebuilt = window_days.isin(estimated.get("Binance", pd.DatetimeIndex([]))).sum()
+            note = f" · {rebuilt} of 7 days estimated" if rebuilt else ""
             items.append((f"Funding, Binance (7-day avg to {funding7.index[-1]:%d %b})", f"{funding7.iloc[-1]:.1f}%",
-                          float("nan"), "Longs pay shorts" if funding7.iloc[-1] > 0 else "Shorts pay longs"))
+                          float("nan"), ("Longs pay shorts" if funding7.iloc[-1] > 0 else "Shorts pay longs") + note))
         cards(items)
         st.caption("Basis: CME front-month close (Yahoo Finance) vs Coinbase spot at the 15:00 Chicago settlement "
                    f"hour, not annualised within {derivatives.MIN_DAYS} days of expiry; the card shows the last "
                    "settlement of the chart. T-bill: US Treasury 4-week bill, coupon equivalent on a 365-day year, "
                    "like the basis. Funding, "
-                   "annualised: Binance, the largest venue (on US servers its public files stop at the end of last "
-                   "month).")
+                   "annualised: Binance, the largest venue. On US servers Binance's official files stop at the end of "
+                   "last month; later days are rebuilt from its published premium index with its formula (dotted; "
+                   "about 0.6 pp per year from the official rates in November 2026) until the month is published.")
 
         st.subheader(f"Basis, funding and T-bill (% per year){price_comparison}",
                      help="A basis trade buys spot (or an ETF) and sells CME futures: it earns the basis. "
@@ -834,7 +853,7 @@ def main() -> None:
         fig = figure(percent=True)
         line(fig, smoothed(annual).loc[span], "CME basis (annualised)", theme.BLUE, 1, suffix="%")
         if len(binance):
-            line(fig, smoothed(binance).loc[span], "Funding, Binance", theme.AMBER, 1, suffix="%")
+            funding_lines(fig, binance, "Funding, Binance", theme.AMBER, "Binance", 2.6)
         if len(bill):
             line(fig, bill.loc[span], "4-week T-bill", theme.TEAL, 2, dash="dash", width=2, suffix="%")
         zero_line(fig)
@@ -852,7 +871,7 @@ def main() -> None:
             venue_colors = derivatives.VENUE_COLORS
             fig = figure(height=360, percent=True)
             for venue in chosen_venues:
-                line(fig, smoothed(daily[venue]).loc[span], venue, venue_colors[venue], 1, width=2, suffix="%")
+                funding_lines(fig, daily[venue], venue, venue_colors[venue], venue, 2)
             zero_line(fig)
             show(fig, key="funding_venues")
 

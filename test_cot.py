@@ -541,5 +541,30 @@ class COTTests(unittest.TestCase):
         self.assertEqual(rolls["Last day before expiry"].iloc[0], pd.Timestamp("2026-12-23"))
         self.assertAlmostEqual(rolls["Premium (%)"].iloc[0], 0.05)
 
+    def test_binance_online_adds_marked_estimates_after_the_last_official_month(self):
+        from derivatives import _events, binance_funding, estimated_days
+
+        official = _events([int(pd.Timestamp("2026-11-30 16:00").timestamp() * 1000)], [0.0001], [8])
+
+        def estimate(symbol, times, hours=8):
+            return pd.Series(0.0002, index=times[:3])
+
+        with patch("derivatives.binance_api_funding", side_effect=DataError("451")), \
+                patch("derivatives.binance_file_funding", return_value=official), \
+                patch("derivatives.binance_estimated_funding", side_effect=estimate), \
+                patch("derivatives._now", return_value=pd.Timestamp("2026-12-02 10:00")):
+            events = binance_funding("BTCUSDT", None, pd.Timestamp("2019-09-01"))
+        self.assertEqual(list(events.index), list(pd.to_datetime(["2026-11-30 16:00", "2026-12-01 00:00",
+                                                                  "2026-12-01 08:00", "2026-12-01 16:00"])))
+        self.assertEqual(list(events["estimated"]), [False, True, True, True])
+        self.assertEqual(list(estimated_days(events)), [pd.Timestamp("2026-12-01")])
+        # Once Binance publishes December, the official rate replaces the estimate at the same time.
+        history = History()
+        history.read(lambda since: events)
+        replaced = _events([int(pd.Timestamp("2026-12-01 00:00").timestamp() * 1000)], [0.00015], [8])
+        merged, _ = history.read(lambda since: replaced, force=True)
+        self.assertFalse(merged.loc["2026-12-01 00:00", "estimated"])
+        self.assertAlmostEqual(merged.loc["2026-12-01 00:00", "hourly"], 0.00015 / 8)
+
 if __name__ == "__main__":
     unittest.main()

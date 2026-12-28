@@ -268,11 +268,15 @@ def fetch_rates(since: pd.Timestamp | None) -> pd.DataFrame:
 # --- funding -----------------------------------------------------------------------------------------------
 # Each fetcher returns raw events: index = funding time (UTC), column "hourly" = rate per hour of exposure.
 
-def _events(times, rates, hours) -> pd.DataFrame:
+def _events(times, rates, hours, estimated: bool = False) -> pd.DataFrame:
+    """Funding events: rate per hour of exposure. Times are rounded to the minute so the same funding time
+    from two sources (official file, estimate) is one row. 'estimated' marks rates rebuilt by this app."""
     frame = pd.DataFrame({"hourly": pd.to_numeric(pd.Series(list(rates)), errors="coerce").to_numpy()
-                          / pd.Series(list(hours), dtype=float).to_numpy()},
-                         index=pd.DatetimeIndex(pd.to_datetime(list(times), unit="ms"), name="time"))
-    frame = frame.dropna()
+                          / pd.Series(list(hours), dtype=float).to_numpy(),
+                          "hours": pd.Series(list(hours), dtype=float).to_numpy(),
+                          "estimated": estimated},
+                         index=pd.DatetimeIndex(pd.to_datetime(list(times), unit="ms"), name="time").round("min"))
+    frame = frame.dropna(subset=["hourly"])
     return frame.loc[~frame.index.duplicated(keep="last")].sort_index()
 
 
@@ -293,11 +297,38 @@ def _binance_file(url: str) -> pd.DataFrame | None:
 
 
 def binance_funding(symbol: str, since: pd.Timestamp | None, first: pd.Timestamp) -> pd.DataFrame:
-    """Binance API (up to date, refused from US servers), otherwise its public data files."""
+    """Binance API (official, up to date; refused from US servers). Otherwise the official monthly files,
+    then, for the days after the last published month, rates rebuilt from the daily premium index files
+    (marked estimated; replaced by official rates once Binance publishes the month)."""
     try:
         return binance_api_funding(symbol, since, first)
     except DataError:
-        return binance_file_funding(symbol, since, first)
+        pass
+    try:
+        official = binance_file_funding(symbol, since, first)
+    except DataError:
+        official = pd.DataFrame(columns=["hourly", "hours", "estimated"])
+    if official.empty:
+        if since is None:
+            raise DataError(f"Binance: no funding data for {symbol}.")
+        last, hours = since.floor("h"), 8.0
+    else:
+        last, hours = official.index.max(), float(official["hours"].iloc[-1])
+    step = pd.Timedelta(hours=hours)
+    times = pd.date_range(last + step, _now().floor("h"), freq=step)
+    estimate = pd.Series(dtype=float)
+    if len(times):
+        try:
+            estimate = binance_estimated_funding(symbol, times, hours=hours)
+        except DataError:
+            estimate = pd.Series(dtype=float)
+    estimated = _events([_ms(t) for t in estimate.index], estimate.to_numpy(), [hours] * len(estimate),
+                        estimated=True)
+    parts = [p for p in (official, estimated) if not p.empty]
+    if not parts:
+        return official
+    combined = pd.concat(parts)
+    return combined.loc[~combined.index.duplicated(keep="first")].sort_index()
 
 
 def binance_api_funding(symbol: str, since: pd.Timestamp | None, first: pd.Timestamp) -> pd.DataFrame:
@@ -487,6 +518,14 @@ def roll_consistency(basis: pd.DataFrame) -> pd.DataFrame:
         rows.append({"Expiry": expiry, "Last day before expiry": day,
                      "Days to expiry": last["Days to expiry"].iloc[-1], "Premium (%)": last["Premium (%)"].iloc[-1]})
     return pd.DataFrame(rows)
+
+
+def estimated_days(events: pd.DataFrame) -> pd.DatetimeIndex:
+    """UTC days containing at least one estimated rate."""
+    if events.empty or "estimated" not in events:
+        return pd.DatetimeIndex([])
+    flags = events["estimated"].astype(bool)
+    return pd.DatetimeIndex(flags.loc[flags].index.normalize().unique())
 
 
 def daily_funding(events: pd.DataFrame) -> pd.Series:
