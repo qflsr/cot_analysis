@@ -830,6 +830,8 @@ def main() -> None:
             else:
                 items.append((f"CME basis, front month ({day:%d %b})", "—", float("nan"),
                               f"{detail}: not annualised within {derivatives.MIN_DAYS} days of expiry"))
+                items.append(("Basis minus 4-week T-bill", "—", float("nan"),
+                              "No annualised basis on the last settlement"))
         if len(funding7):
             # Neutral colour: high funding means expensive leverage, not good news.
             window_days = pd.date_range(funding7.index[-1] - pd.Timedelta(days=6), funding7.index[-1])
