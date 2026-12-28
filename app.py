@@ -339,6 +339,19 @@ def main() -> None:
     price_label = f"{market.ticker} price" if market.ticker else "Price"
     weekly_price = daily_price.reindex(hist.index, method="ffill", tolerance=pd.Timedelta(days=4)) \
         if not daily_price.empty else pd.Series(float("nan"), index=hist.index)
+    if market.ticker in ("BTC", "ETH") and market.price in CRYPTO:
+        # Positions are as of the report date's CME close: use spot at that day's 15:00 Chicago settlement.
+        try:
+            with st.spinner("Loading hourly prices (the first load can take a minute)…"):
+                hourly, warn_hourly = price_cache(f"spot_hourly:{market.ticker}").read(
+                    lambda since: derivatives.fetch_spot_hourly(market.ticker, since,
+                                                                derivatives.CME_START[market.ticker]), force=force)
+            if warn_hourly:
+                data_warning("Hourly price refresh failed. Showing cached prices.", warn_hourly)
+            weekly_price = derivatives.spot_at_settlement(hourly["open"], hist.index)
+        except DataError as exc:
+            data_warning("Hourly prices unavailable: no price at the report-date settlement.", exc)
+            weekly_price = pd.Series(float("nan"), index=hist.index)
     price = daily_price.loc[start:latest] if not daily_price.empty else daily_price
     quote_unit = market.price_unit
     price_comparison = f" vs. {price_label}" if price.notna().any() else ""
@@ -809,7 +822,6 @@ def main() -> None:
         funding7 = binance.loc[:data_end].rolling("7D").mean()
         bill = tbill.loc[:data_end].dropna()
         last_annual = annual.dropna()
-        last_bill = bill.iloc[-1] if len(bill) else float("nan")
         curve_table = pd.DataFrame()
         if not basis.empty:
             loaded_curve, _ = snapshot_cache(f"curve:{coin}").read(
@@ -824,9 +836,12 @@ def main() -> None:
             detail = f"Premium {row['Premium (%)']:+.2f}% · {row['Days to expiry']:.0f} days to {row['Expiry']:%d %b}"
             if pd.notna(annual_now):
                 items.append((f"CME basis, front month ({day:%d %b})", f"{annual_now:.1f}%", float("nan"), detail))
-                spread = annual_now - last_bill
-                items.append(("Basis minus 4-week T-bill", f"{spread:+.1f} pp", spread,
-                              f"T-bill {last_bill:.2f}%" if pd.notna(last_bill) else ""))
+                same_day = bill.loc[bill.index <= day]
+                bill_then = same_day.iloc[-1] if len(same_day) and same_day.index[-1] == day else float("nan")
+                spread = annual_now - bill_then
+                items.append(("Basis minus 4-week T-bill", f"{spread:+.1f} pp" if pd.notna(spread) else "—", spread,
+                              f"T-bill {bill_then:.2f}% on {day:%d %b}" if pd.notna(bill_then)
+                              else f"No Treasury rate published for {day:%d %b}"))
             else:
                 items.append((f"CME basis, front month ({day:%d %b})", "—", float("nan"),
                               f"{detail}: not annualised within {derivatives.MIN_DAYS} days of expiry"))
@@ -947,7 +962,9 @@ def main() -> None:
                                          hovertemplate="%{y:+,.0f} US$ m<extra></extra>"), secondary_y=False)
                     basis_traces(fig, annual.loc[window], weekly_basis.loc[window])
                     fig.update_yaxes(visible=True, side="right", showgrid=False, ticksuffix="%",
-                                     tickfont_color=theme.PRICE, secondary_y=True)
+                                     tickfont_color=theme.PRICE, title_text="Basis, % per year",
+                                     title_font_color=theme.PRICE, secondary_y=True)
+                    fig.update_yaxes(title_text="ETF net flow, US$ m", secondary_y=False)
                     zero_line(fig)
                     show(fig, key="basis_vs_etf")
                 except DataError as exc:

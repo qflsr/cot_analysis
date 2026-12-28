@@ -109,9 +109,10 @@ def no_settlement_days(start: pd.Timestamp, end: pd.Timestamp) -> pd.Series:
     on 24 December (CME holiday settlement schedules).
     """
     from pandas.tseries.holiday import (GoodFriday, Holiday, USLaborDay, USMartinLutherKingJr, USMemorialDay,
-                                        USPresidentsDay, USThanksgivingDay, nearest_workday)
+                                        USPresidentsDay, USThanksgivingDay, nearest_workday, sunday_to_monday)
 
-    rules = [Holiday("New Year's Day", month=1, day=1, observance=nearest_workday), USMartinLutherKingJr,
+    # New Year's Day on a Saturday is not moved to Friday 31 December: CME stays open that day.
+    rules = [Holiday("New Year's Day", month=1, day=1, observance=sunday_to_monday), USMartinLutherKingJr,
              USPresidentsDay, GoodFriday, USMemorialDay,
              Holiday("Juneteenth", month=6, day=19, start_date="2022-06-19", observance=nearest_workday),
              Holiday("Independence Day", month=7, day=4, observance=nearest_workday), USLaborDay,
@@ -135,7 +136,7 @@ def contract_symbol(root: str, expiry: pd.Timestamp) -> str:
 
 # --- basis -------------------------------------------------------------------------------------------------
 
-def basis_frame(futures: pd.Series, spot_hourly: pd.Series) -> pd.DataFrame:
+def basis_frame(futures: pd.Series, spot_hourly: pd.Series, now: pd.Timestamp | None = None) -> pd.DataFrame:
     """Daily CME basis.
 
     futures: front-month daily close by trade date. spot_hourly: spot price at the start of each UTC hour.
@@ -143,7 +144,8 @@ def basis_frame(futures: pd.Series, spot_hourly: pd.Series) -> pd.DataFrame:
     Annualised (%) = premium x 365 / days to expiry; left empty within MIN_DAYS of expiry.
     No premium on days whose Yahoo close is not a 15:00 Chicago price of the front month: expiry days (the
     close is the expiring contract's final settlement at 16:00 London) and days without the regular
-    settlement (US holidays, early settlements). The reason is in the "Excluded" column.
+    settlement (US holidays, early settlements), weekend rows, and the session still in progress (its close is
+    the latest trade, not a settlement). The reason is in the "Excluded" column.
     """
     futures = futures.dropna().sort_index()
     futures = futures.loc[~futures.index.duplicated(keep="last")]
@@ -161,6 +163,9 @@ def basis_frame(futures: pd.Series, spot_hourly: pd.Series) -> pd.DataFrame:
         excluded.loc[frame.index.isin(special.index)] = special.reindex(frame.index).dropna()
         calendar = expiries(frame.index.min() - pd.Timedelta(days=40), frame.index.max())
         excluded.loc[frame.index.isin(calendar)] = "Expiry day: final settlement of the expiring contract"
+        finished = last_completed_session(_now() if now is None else now)
+        excluded.loc[frame.index > finished] = "Session not finished: latest trade, not a settlement"
+        excluded.loc[frame.index.weekday >= 5] = "Weekend: no CME settlement"
     frame["Excluded"] = excluded
     frame["Premium (%)"] = (100 * (frame["Futures"] / frame["Spot"] - 1)).where(excluded == "")
     frame["Annualised basis (%)"] = (frame["Premium (%)"] * 365 / frame["Days to expiry"]).where(
@@ -253,10 +258,22 @@ def curve(coin: str, spot_hourly: pd.Series, months: int = 6) -> pd.DataFrame:
 
 
 def last_completed_session(now: pd.Timestamp) -> pd.Timestamp:
-    """Trade date of the last finished CME session (it closes at 16:00 Chicago): today after 16:15, else before."""
+    """Trade date of the last finished CME session (it closes at 16:00 Chicago): today after 16:15, else the day
+    before; weekends roll back to Friday (no session settles on Saturday or Sunday)."""
     local = now.tz_localize("UTC").tz_convert("America/Chicago")
     date = local.normalize().tz_localize(None)
-    return date if local.hour * 60 + local.minute >= 16 * 60 + 15 else date - pd.Timedelta(days=1)
+    if local.hour * 60 + local.minute < 16 * 60 + 15:
+        date -= pd.Timedelta(days=1)
+    while date.weekday() >= 5:
+        date -= pd.Timedelta(days=1)
+    return date
+
+
+def spot_at_settlement(spot_hourly: pd.Series, dates: pd.DatetimeIndex) -> pd.Series:
+    """Spot at the 15:00 Chicago settlement hour of each date (NaN when that hour is missing)."""
+    spot = spot_hourly.dropna().sort_index()
+    spot = spot.loc[~spot.index.duplicated(keep="last")]
+    return pd.Series(spot.reindex(at_local_hour(dates, SETTLEMENT)).to_numpy(), index=dates)
 
 
 TREASURY = ("https://home.treasury.gov/resource-center/data-chart-center/interest-rates/daily-treasury-rates.csv/"
@@ -321,7 +338,10 @@ def _events(times, rates, hours, estimated: bool = False) -> pd.DataFrame:
 
 
 def _binance_file(url: str) -> pd.DataFrame | None:
-    response = requests.get(url, headers=HEADERS, timeout=(10, 30))
+    try:
+        response = requests.get(url, headers=HEADERS, timeout=(10, 30))
+    except requests.RequestException as exc:
+        raise DataError(f"data.binance.vision: {exc}") from exc
     if response.status_code == 404:
         return None
     try:
@@ -432,7 +452,10 @@ def _premium_minutes(symbol: str, day: pd.Timestamp) -> pd.Series | None:
     """Binance premium index, 1-minute klines for one UTC day: close of each minute, indexed by minute start."""
     url = (f"https://data.binance.vision/data/futures/um/daily/premiumIndexKlines/{symbol}/1m/"
            f"{symbol}-1m-{day:%Y-%m-%d}.zip")
-    response = requests.get(url, headers=HEADERS, timeout=(10, 30))
+    try:
+        response = requests.get(url, headers=HEADERS, timeout=(10, 30))
+    except requests.RequestException as exc:
+        raise DataError(f"data.binance.vision: {exc}") from exc
     if response.status_code == 404:
         return None
     try:

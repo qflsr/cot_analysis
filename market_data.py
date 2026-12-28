@@ -127,7 +127,9 @@ class History:
                         if self.frame.empty:
                             merged = update
                         else:
-                            kept = self.frame.loc[~self.frame.index.isin(update.index)]
+                            # The download covers everything from `since` on: drop the cached rows of that window
+                            # so rows the source moved or removed (e.g. a relabelled session) do not linger.
+                            kept = self.frame.loc[self.frame.index < since] if since is not None else self.frame.iloc[:0]
                             merged = pd.concat([kept, update])
                         self.frame = merged.loc[~merged.index.duplicated(keep="last")].sort_index()
                 except DataError as exc:

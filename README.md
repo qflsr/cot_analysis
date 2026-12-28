@@ -45,7 +45,7 @@ Prices: Coinbase Exchange daily close (UTC) for BTC and ETH, extended with Yahoo
 
 ## Prices, cache and theme
 
-The report-date price is the daily close on or before the CFTC positions date (usually Tuesday), with a maximum four-day lookback. Charts show daily closes up to the last selected report date. The Cycles view uses the latest available completed daily close.
+The report-date price is, for BTC and ETH, the Coinbase price at the 15:00 Chicago CME settlement of the CFTC positions date (usually Tuesday); for other markets, the daily close on or before that date, with a maximum four-day lookback. Charts show daily closes up to the last selected report date. The Cycles view uses the latest available completed daily close.
 
 Price cards and chart axes use the reference series' quote unit, not the futures contract size: USD/BTC, USD/ETH, USD/EUR, index points (E-mini S&P 500), USD/troy oz (gold), USD/barrel (WTI), or USD/MMBtu (natural gas). Price changes are still percentages.
 

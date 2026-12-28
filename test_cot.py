@@ -305,7 +305,10 @@ class COTTests(unittest.TestCase):
         days = pd.date_range("2014-09-17", "2026-12-12")
         prices = pd.DataFrame({"close": 100.0}, index=pd.DatetimeIndex(days, name="date"))
         etf = parse_farside(BTC_PAGE.replace("16 Jan 2024", "11 Dec 2026"))
+        hourly = pd.DataFrame({"open": 100.0}, index=pd.DatetimeIndex(
+            pd.date_range("2017-12-18", "2026-12-17", freq="h"), name="time"))
         with (patch("market_data.FEATURED", (btc,)),
+              patch("derivatives.fetch_spot_hourly", return_value=hourly),
               patch("market_data.fetch_cot", return_value=cot),
               patch("market_data.fetch_crypto_history", return_value=prices),
               patch("market_data.fetch_etf_flows", return_value=etf)):
@@ -584,6 +587,36 @@ class COTTests(unittest.TestCase):
         self.assertTrue(pd.isna(frame.loc["2025-05-30", "Premium (%)"]))  # May expiry
         self.assertTrue(frame.loc["2025-05-30", "Excluded"].startswith("Expiry day"))
         self.assertTrue(pd.notna(frame.loc["2025-06-02", "Premium (%)"]))
+
+    def test_review_fixes_ghost_rows_new_year_sessions_and_report_date_price(self):
+        import requests
+
+        from derivatives import _binance_file, basis_frame, no_settlement_days, spot_at_settlement
+
+        # A2: a row the source moved (26 Dec relabelled 28 Dec) does not stay in the cache.
+        first = frame({"2026-12-23": {"close": 1.0}, "2026-12-26": {"close": 2.0}})
+        moved = frame({"2026-12-23": {"close": 1.0}, "2026-12-28": {"close": 3.0}})
+        history = History(overlap_days=3)
+        history.read(lambda since: first)
+        cached, _ = history.read(lambda since: moved, force=True)
+        self.assertEqual(list(cached.index), [pd.Timestamp("2026-12-23"), pd.Timestamp("2026-12-28")])
+        # A3: CME is open on Friday 31 December when New Year's Day is a Saturday.
+        special = no_settlement_days(pd.Timestamp("2021-12-01"), pd.Timestamp("2022-01-31"))
+        self.assertNotIn(pd.Timestamp("2021-12-31"), special.index)
+        # A1: weekend rows and the unfinished session get no premium.
+        dates = pd.DatetimeIndex(["2026-12-23", "2026-12-26", "2026-12-28"])
+        spot = pd.Series(100.0, index=pd.date_range("2026-12-20", "2026-12-29", freq="h"))
+        basis = basis_frame(pd.Series(101.0, index=dates), spot, now=pd.Timestamp("2026-12-28 17:00"))
+        self.assertTrue(basis.loc["2026-12-26", "Excluded"].startswith("Weekend"))
+        self.assertTrue(basis.loc["2026-12-28", "Excluded"].startswith("Session not finished"))
+        self.assertTrue(pd.notna(basis.loc["2026-12-23", "Premium (%)"]))
+        # A6: the report-date price is spot at the 15:00 Chicago settlement (21:00 UTC in winter).
+        spot.loc["2026-12-22 21:00"] = 123.0
+        self.assertEqual(spot_at_settlement(spot, pd.DatetimeIndex(["2026-12-22"])).iloc[0], 123.0)
+        # A4: a network failure on Binance files is a DataError, not a crash.
+        with patch("derivatives.requests.get", side_effect=requests.ConnectionError("reset")):
+            with self.assertRaises(DataError):
+                _binance_file("https://data.binance.vision/x.zip")
 
 if __name__ == "__main__":
     unittest.main()
